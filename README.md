@@ -53,6 +53,8 @@ The key is the gateway's identity for the container. Do not reuse your personal
 key.
 
 An existing SSH agent is an [opt-in alternative](docs/configuration.md#ssh-agent-authentication-opt-in).
+Terok users can instead share vault keys through the
+[host-side vault signer](docs/operations.md#terok-vault-signer).
 
 ### 2. Gateway host - configure (bootstrap)
 

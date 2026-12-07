@@ -169,6 +169,111 @@ References: [systemd service environments](https://www.freedesktop.org/software/
 [environment.d](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html),
 [manager environment commands](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#Environment%20Commands).
 
+### Terok vault signer
+
+For a gateway running under the same host account as Terok, the optional
+`computeMCP-vault-signer` launcher exposes vault-backed SSH-agent sockets.
+It requires a Terok installation providing `terok ssh serve`; the gateway's
+SSH-agent support remains unchanged. No vault dependency is added to computeMCP.
+
+**One systemd user service serves every configured target.** The launcher reads
+the same gateway configuration (including its include files), then replaces
+itself with Terok's signer. It does not keep a second process running, open the
+vault, mint tokens, or implement another SSH protocol. These are host-side
+sockets, not the token-handshake sockets mounted into Terok task containers.
+Do not mount the host sockets into tasks.
+
+The service creates sockets under `$XDG_RUNTIME_DIR/computeMCP-vault`:
+
+| Socket | Vault key selection |
+| --- | --- |
+| `.default.sock` | Keys assigned to `@computeMCP` |
+| `<target>.sock` | Keys assigned to `@computeMCP.<target>`, or `@computeMCP` if the target scope has no assignments |
+
+Scopes and target names are case-sensitive. A target override replaces the
+default key set; they are never merged. Removing its last assignment restores
+the default. Empty overrides that block fallback are not supported. Vault or
+signer failures do not cause fallback to unrelated credentials.
+
+#### Assign keys and configure the target
+
+Link existing vault keys without copying private material or creating new keys:
+
+```bash
+terok ssh list
+terok ssh link '@computeMCP' --key-id 42
+# Optional target-specific override:
+terok ssh link '@computeMCP.freyja' --key-id 57
+```
+
+Once populated, these scopes also appear in Terok's SSH key-assignment TUI.
+One key can remain assigned to both a Terok project and computeMCP.
+
+Point each participating target at its socket. For a direct SSH connection to
+Freyja, use the actual absolute runtime path printed by
+`printf '%s\n' "$XDG_RUNTIME_DIR/computeMCP-vault/freyja.sock"`:
+
+```toml
+[targets.freyja]
+transport = "direct"
+remote_host = "freyja.ditch.cz"
+remote_port = 22
+container_user = "barclay"
+agent_path = "/run/user/1000/computeMCP-vault/freyja.sock"
+host_key_check = "on"
+host_key_sha256 = "SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT"
+host_key_algorithms = ["ssh-ed25519"]
+```
+
+Replace the example UID and fingerprint. TOML does not expand environment
+variables. Despite its name, `container_user` controls direct host connections
+too; `user` is the route-hop account. Omit `client_key` for agent-only use.
+For bundle provisioning, also set `client_public_key` to the intended public
+key, as described in [SSH-agent authentication](configuration.md#ssh-agent-authentication-opt-in).
+Routed targets must not override this agent with a different `IdentityAgent`
+in their SSH alias configuration.
+
+#### Install the single service
+
+From the computeMCP checkout, install the signer and opt-in gateway drop-in:
+
+```bash
+install -Dm644 systemd/compute-mcp-vault-signer.service \
+  "$HOME/.config/systemd/user/compute-mcp-vault-signer.service"
+install -Dm644 systemd/compute-mcp-gateway.service.d/vault.conf \
+  "$HOME/.config/systemd/user/compute-mcp-gateway.service.d/vault.conf"
+systemctl --user daemon-reload
+systemctl --user restart compute-mcp-gateway.service
+```
+
+The supplied unit expects both commands in `~/.local/bin`, as installed by
+pipx. If the gateway uses `--config`, give the signer the same `--config` in a
+unit override. `computeMCP-vault-signer --help` also exposes `--terok` for a
+different Terok executable and `--socket-dir` for a custom runtime location.
+
+The gateway starts the signer and waits until all sockets are ready. Stopping
+or restarting the gateway stops or restarts its signer; there is no unit per
+target. The private runtime directory is removed when the signer stops. Vault
+unlocking uses Terok's normal host policy, not an interactive gateway prompt.
+If the vault is locked, unlock it through Terok and restart the gateway.
+
+Assignment changes apply to subsequent signing requests without a restart.
+After **adding or removing targets**, restart the gateway service so the signer
+rebuilds its sockets from the new target list; gateway `reload` alone does not
+change the signer's listeners. Previously authenticated SSH connections do not
+change identity or lose access when a key is unassigned; restart the gateway
+when immediate connection termination is needed.
+
+The signer joins the generic `terok-vault.slice` so Terok's panic action can
+stop it without knowing computeMCP's service name. Keep that slice assignment
+when customizing the unit; a manually launched foreground signer is not
+managed by this systemd shutdown path. The unit and gateway drop-in bound
+shutdown to five seconds each. An ordinary vault lock only
+removes unlock material; it does not close an already-open signer. Before a
+vault rekey, stop the gateway service (which stops its signer), then start it
+again after rekeying. The existing vault DB-holder checks refuse a rekey while
+the signer still has the DB open.
+
 ### Reloading
 
 Two equivalent triggers re-read the full graph (config, tokens, `systems/`):
