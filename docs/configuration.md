@@ -253,9 +253,10 @@ infrastructure detail, not an operator hint.
 |---|---|---|---|---|---|
 | `user` | optional | string | *Route* login account used for the gateway → route hop. Empty (or absent) defers the user to the SSH alias or local account. Must be a string. | e.g. `"alice"`, `""` | not set → loader falls back to `""` |
 | `container_user` | optional (conditionally mandatory — see note) | string | Container login account (see note above). Required to be valid and non-root when set; `root` is rejected. | e.g. `"ubuntu"`, `"test"` | not set → resolves to `$COMPUTEMCP_SSH_USER` else `"ubuntu"` |
-| `client_key` | optional | string | Container private-key path on the gateway. A bundle requires this or `client_public_key`. Route authentication uses the SSH alias identities, never this key. The container dial offers only this key: the agent of `SSH_AUTH_SOCK` is not offered, and an opted-in `agent_path` only signs for this key. The agent is never forwarded to the container. | e.g. `"~/.ssh/computemcp_ed25519"` | not set |
+| `client_key` | optional | string | Container private-key path on the gateway. Route authentication uses the SSH alias identities, never this key. The container dial offers only this key: the agent of `SSH_AUTH_SOCK` is not offered, and an opted-in `agent_path` only signs for this key. The agent is never forwarded to the container. | e.g. `"~/.ssh/computemcp_ed25519"` | not set |
 | `client_public_key` | optional | string | Public-key path selecting the container agent identity and supplying bundle `authorized_keys`. | e.g. `"~/.ssh/computemcp_ed25519.pub"` | not set |
-| `agent_path` | optional | string | Opt into agent authentication; route `IdentityAgent` overrides this socket. | `"SSH_AUTH_SOCK"`, socket path, or `"none"` | not set → legacy authentication |
+| `agent_path` | optional | string | Opt into agent authentication. See below for socket-only bundles. | `"SSH_AUTH_SOCK"`, socket path, or `"none"` | not set → legacy authentication |
+| `client_key_sha256` | optional | string | Select only this agent identity for the final login and container. Requires an enabled `agent_path` and no key files. | OpenSSH `SHA256:…` fingerprint | try agent identities in order |
 | `known_hosts` | optional | string | Path to a known-hosts file. Used when `host_key_sha256` is not set and `host_key_check = "on"`. | e.g. `"~/.ssh/computemcp_known_hosts"` | not set |
 | `host_key_sha256` | optional (conditionally mandatory when `host_key_check = "on"` and `known_hosts` is unset) | string | Exact SHA-256 host key fingerprint pinning the **container** host. Must start with `SHA256:` and be at least 12 characters long. | e.g. `"SHA256:aaa…"` (real fingerprint) | not set |
 | `route_host_key_sha256` | optional | string | Exact SHA-256 fingerprint pinning the **route/login** host, checked before any container dial. Same shape constraint as `host_key_sha256`. | e.g. `"SHA256:bbb…"` | not set |
@@ -347,7 +348,20 @@ ssh-add -l
 computeMCP-gateway
 ```
 
-Add these fields to the target (replace `USER`; omit `client_key` for agent-only use):
+For a bundle, set just `agent_path` and omit both key files. The gateway offers
+keys in socket order and provisions **only the public key accepted by the login
+host**. It uses that same identity for the container, including fresh dedicated
+connections and Slurm jobs over either direct forwarding or mux. No public
+key file or SSH alias is needed. For jobs that outlive a login, pin the
+identity if a new login might accept a different key.
+
+To select one specific key, set `client_key_sha256` to the fingerprint shown by
+`ssh-add -l` for that socket. A missing or rejected key fails authentication.
+Socket-only bundles and pinned targets ignore the final login's `IdentityAgent`
+and `IdentityFile` settings; jump hosts use their own credentials. Neither the
+login nor the container falls back to local keys or password authentication.
+
+For **separate** route and container credentials, use a public file instead:
 
 ```toml
 agent_path = "SSH_AUTH_SOCK"  # or an absolute socket path
@@ -355,7 +369,7 @@ client_public_key = "/home/USER/.ssh/computemcp_container.pub"
 ```
 
 The public key selects the container identity and supplies bundle `authorized_keys`.
-In agent mode, each route hop uses its own `IdentityFile` and `IdentitiesOnly`;
+In this case, each route hop uses its own `IdentityFile` and `IdentitiesOnly`;
 its `IdentityAgent` overrides the target socket. `"none"` disables agent use.
 The gateway never forwards the agent in this mode. Services need the socket
 in their own environment or an explicit path; see
@@ -372,7 +386,7 @@ passphrase. computeMCP prompts for one secret only, so a key that is not
 available in the agent cannot combine its passphrase with a separate 2FA token
 in one request.
 
-In setup, enter `-` at **Private key path**, then supply the public key and socket.
+In setup, enter `-` at **Private key path**, then supply the optional public key and socket.
 Connection errors prompt a generic connectivity check; no VPN management is added.
 
 ## 9. `[targets.<name>.node]`
@@ -655,7 +669,7 @@ How environments share the connection is described in
 Names the helper bundle the gateway deploys to provision the container.
 Requires `transport = "tunnel"` (also `provision-env`). A bundle without
 `deploy-dir` and without `container.storage-root` is a load error; a bundle
-without `client_key` or `client_public_key` is a load error.
+without an enabled `agent_path`, `client_key` or `client_public_key` is a load error.
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
@@ -665,7 +679,7 @@ without `client_key` or `client_public_key` is a load error.
 | `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote **before** the container runtime is used. Non-empty; no NUL or carriage return. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
 
 Unknown keys under `[targets.<name>.bundle]` are a load error. When the bundle
-is present, `COMPUTEMCP_SSH_PUBLIC_KEY` (from `client_public_key` or `client_key`) and
+is present, `COMPUTEMCP_SSH_PUBLIC_KEY` (from the accepted agent key or key file) and
 `COMPUTEMCP_PROVISION_ENV` (joined `provision-env` lines) are entered into the
 provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provisioner-contract).
 
@@ -898,7 +912,7 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_SANDBOX` | `"true"` iff a container exists and `sandbox` is true; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build_location` (normalised: `login`/`compute`), or `"login"`. |
 | `COMPUTEMCP_SSH_USER` | `container_login_user(target)` — the resolved container dial account. Emitted **only** when a container or bundle block is present. |
-| `COMPUTEMCP_SSH_PUBLIC_KEY` | Public key from `client_public_key` or derived from `client_key`. Emitted **only** when a bundle block is present **and** the public key is non-empty. |
+| `COMPUTEMCP_SSH_PUBLIC_KEY` | Bundle public key from the accepted route identity (after agent login), `client_public_key` or `client_key`. |
 | `COMPUTEMCP_PROVISION_ENV` | `bundle.provision_env` lines joined by newline. Emitted **only** when a bundle block is present. An empty tuple yields `""`. |
 
 ### Job stage environment

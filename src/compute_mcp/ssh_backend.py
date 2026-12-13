@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Protocol
 
 import asyncssh
+from asyncssh.public_key import decode_ssh_public_key
 
 from . import mux as mux_module
 from .config import TargetConfig, container_login_user
@@ -118,6 +119,9 @@ async def connect_ssh(
     name: str,
     client_keys: list[str] | tuple[str, ...] | None = None,
     agent_path: str | None = None,
+    agent_only: bool = False,
+    client_key_sha256: str | None = None,
+    client: InteractiveSSHClient | None = None,
     identities_only: bool = False,
     passphrase: str | None = None,
     interactive: bool = False,
@@ -133,14 +137,21 @@ async def connect_ssh(
     """
     try:
         async with authentication_keys(
-            client_keys or (),
+            () if agent_only else client_keys or (),
             agent_path=agent_path,
-            identities_only=identities_only,
+            identities_only=identities_only and not agent_only,
             passphrase=passphrase,
             timeout=connect_timeout,
-            interactive=interactive,
+            interactive=interactive and not agent_only,
         ) as keys:
-            return await asyncssh.connect(
+            if client is not None:
+                kwargs["client_factory"] = lambda: client
+            if agent_only:
+                assert client is not None
+                client.offer_agent_keys(keys, client_key_sha256)
+                kwargs.update(config=None, preferred_auth=("publickey",))
+                keys = None  # Only the client's callback may supply identities.
+            connection = await asyncssh.connect(
                 host,
                 port=port,
                 client_keys=keys,
@@ -153,6 +164,12 @@ async def connect_ssh(
                 ),
                 **kwargs,
             )
+            if agent_only:
+                if client.offered_key is None:
+                    connection.close()
+                    raise AgentError(f"target {name!r} did not authenticate an agent key")
+                connection.set_extra_info(agent_public_key=client.offered_key)
+            return connection
     except AgentError as exc:
         raise SSHError(str(exc)) from exc
     except (OSError, asyncssh.ChannelOpenError) as exc:
@@ -504,6 +521,27 @@ class InteractiveSSHClient(asyncssh.SSHClient):
         # set for that case.
         self._accept_any = accept_any
         self._prompter = prompter
+        self._agent_keys = iter(())
+        self.offered_key: asyncssh.SSHKey | None = None
+
+    def offer_agent_keys(self, keys, fingerprint: str | None) -> None:
+        """Offer socket identities in order, or only the explicitly pinned one."""
+        candidates = [
+            (pair, decode_ssh_public_key(pair.public_data))
+            for pair in keys if not pair.has_cert
+        ]
+        if fingerprint:
+            candidates = [
+                (pair, key) for pair, key in candidates if key.get_fingerprint() == fingerprint
+            ]
+            if not candidates:
+                raise AgentError(f"SSH agent has no identity matching client_key_sha256 {fingerprint}")
+        self._agent_keys = iter(candidates)
+
+    def public_key_auth_requested(self):
+        """AsyncSSH requests the next key only when the previous one failed."""
+        pair, self.offered_key = next(self._agent_keys, (None, None))
+        return pair
 
     def validate_host_public_key(self, host, addr, port, key) -> bool:
         if self._accept_any:
@@ -626,6 +664,8 @@ async def dial_route(
     keepalive_interval: int = 30,
     keepalive_count_max: int = 3,
     agent_path: str | None = None,
+    agent_only: bool = False,
+    client_key_sha256: str | None = None,
     identities_only: bool = False,
     tunnel: asyncssh.SSHClientConnection | None = None,
 ) -> asyncssh.SSHClientConnection:
@@ -643,10 +683,6 @@ async def dial_route(
     """
     accept_any = host_key_check == "off"
     pin = host_key_sha256
-
-    client_factory = lambda: InteractiveSSHClient(
-        pin, prompter, accept_any=accept_any
-    )
 
     if known_hosts is not None:
         selected_known_hosts = known_hosts
@@ -668,6 +704,8 @@ async def dial_route(
             username=username,
             client_keys=client_keys,
             agent_path=agent_path,
+            agent_only=agent_only,
+            client_key_sha256=client_key_sha256,
             identities_only=identities_only,
             passphrase=passphrase,
             interactive=prompter is not None,
@@ -675,7 +713,7 @@ async def dial_route(
             # says; connect_ssh already does so in agent mode.
             **({"agent_forwarding": False} if agent_path is None else {}),
             known_hosts=selected_known_hosts,
-            client_factory=client_factory,
+            client=InteractiveSSHClient(pin, prompter, accept_any=accept_any),
             server_host_key_algs=host_key_algorithms or (),
             # Prefer the natural 2FA method.  When a server offers both
             # ``password`` and ``keyboard-interactive``, spending a single-use
@@ -755,8 +793,9 @@ class SSHBackend:
         self._sftp_sems: dict[object, asyncio.Semaphore] = {}
 
     @staticmethod
-    def _endpoint_key(host: str, port: int) -> str:
-        return f"{host}:{port}"
+    def _endpoint_key(host: str, port: int, fingerprint: str | None = None) -> str:
+        """Do not reuse a connection authenticated with a different agent key."""
+        return f"{host}:{port}" + (f"/{fingerprint}" if fingerprint else "")
 
     def _lock(self, target: str) -> asyncio.Lock:
         return self._locks.setdefault(target, asyncio.Lock())
@@ -850,7 +889,7 @@ class SSHBackend:
     ) -> asyncssh.SSHClientConnection:
         async with self._lock(target.name):
             existing = self._connections.get(target.name)
-            key = self._endpoint_key(host, port)
+            key = self._endpoint_key(host, port, target.client_key_sha256)
             if (
                 existing is not None
                 and existing[1] == key  # same endpoint a refresh did not change
@@ -933,7 +972,7 @@ class SSHBackend:
                 self._job_generations[job_id] = generation
             await self._fence_older_generations(job_id, generation)
             existing = self._job_connections.get(key)
-            endpoint = self._endpoint_key(host, port)
+            endpoint = self._endpoint_key(host, port, target.client_key_sha256)
             if (
                 existing is not None
                 and existing.endpoint_key == endpoint
@@ -972,12 +1011,13 @@ class SSHBackend:
         generation: int,
         host: str,
         port: int,
-        endpoint: str,
+        endpoint_key: str,
         transport,
         prompter: _Prompter | None,
     ) -> _JobConnection:
         """Open one mux stream and run a real container SSH client over it."""
-        stream = await transport.open_stream(job_id, endpoint)
+        # The mux takes a plain address, not the credential-scoped cache key.
+        stream = await transport.open_stream(job_id, self._endpoint_key(host, port))
         try:
             gateway_sock, pump_sock = socket.socketpair()
         except OSError as exc:
@@ -1033,7 +1073,7 @@ class SSHBackend:
         return _JobConnection(
             job_id=job_id,
             generation=generation,
-            endpoint_key=endpoint,
+            endpoint_key=endpoint_key,
             conn=conn,
             stream=stream,
             pump_writer=pump_writer,
@@ -1211,10 +1251,6 @@ class SSHBackend:
                 "refusing to connect without host-key verification "
                 "(set host_key_check='off' to disable explicitly)"
             )
-        client_factory = lambda: InteractiveSSHClient(
-            pin, active_prompter, accept_any=accept_any
-        )
-
         client_keys = [target.client_key] if target.client_key else []
         if target.client_public_key:
             client_keys.append(target.client_public_key)
@@ -1233,6 +1269,8 @@ class SSHBackend:
                 username=username,
                 client_keys=client_keys,
                 agent_path=target.agent_path,
+                agent_only=target.agent_only,
+                client_key_sha256=target.client_key_sha256,
                 # The container sshd is untrusted: never forward the agent to it,
                 # and never let asyncssh add the ambient agent beside the
                 # container key.  Otherwise every agent key is offered before
@@ -1243,7 +1281,7 @@ class SSHBackend:
                 passphrase=passphrase,
                 interactive=active_prompter is not None,
                 known_hosts=known_hosts,
-                client_factory=client_factory,
+                client=InteractiveSSHClient(pin, active_prompter, accept_any=accept_any),
                 server_host_key_algs=server_host_key_algs,
                 connect_timeout=10.0,
                 keepalive_interval=30,

@@ -369,6 +369,31 @@ def _route_client_keys(target: TargetConfig, info: dict) -> list[str]:
     return keys
 
 
+def _hop_auth(target: TargetConfig, hop: dict, route: dict) -> dict:
+    """Keep the target's socket exclusive to the final login, not its jumps."""
+    if target.agent_only and hop is route:
+        return {
+            "client_keys": [],
+            "agent_path": target.agent_path,
+            "agent_only": True,
+            "client_key_sha256": target.client_key_sha256,
+        }
+    return {
+        "client_keys": _route_client_keys(target, hop if target.agent_path is not None else route),
+        "agent_path": "none" if target.agent_only else target.agent_path,
+    }
+
+
+def route_agent_key(target: TargetConfig, connection: asyncssh.SSHClientConnection) -> asyncssh.SSHKey:
+    """Keep provisioning and subsequent container dials on the same identity."""
+    key = connection.get_extra_info("agent_public_key")
+    if key is None or (
+        target.client_key_sha256 and key.get_fingerprint() != target.client_key_sha256
+    ):
+        raise TunnelError(f"target {target.name!r}: reconnect with the selected agent key")
+    return key
+
+
 async def _close_connection(conn: asyncssh.SSHClientConnection | None) -> None:
     if conn is None:
         return
@@ -391,6 +416,8 @@ async def _dial_hop(
     passphrase: str | None = None,
     connect_timeout: float | None = None,
     agent_path: str | None = None,
+    agent_only: bool = False,
+    client_key_sha256: str | None = None,
 ) -> asyncssh.SSHClientConnection:
     """Dial one route hop, optionally through an already-open jump connection.
 
@@ -407,18 +434,24 @@ async def _dial_hop(
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
     if not info.get("pubkey", True):
+        if agent_only:
+            raise TunnelError(f"route {name!r}: PubkeyAuthentication no forbids agent-only login")
         # PubkeyAuthentication no: no key file and no agent key.  Without keys
         # and agent_path the legacy path passes client_keys=None to asyncssh,
         # which then neither loads key files nor contacts an agent.
         client_keys = []
         agent_path = None
+    elif not agent_only and agent_path is not None:
+        agent_path = info.get("agent_path") or agent_path
     return await dial_route(
         name=name,
         host=host,
         port=port,
         username=username,
         client_keys=client_keys,
-        agent_path=(info.get("agent_path") or agent_path) if agent_path is not None else None,
+        agent_path=agent_path,
+        agent_only=agent_only,
+        client_key_sha256=client_key_sha256,
         identities_only=info.get("identities_only", False),
         passphrase=passphrase,
         prompter=prompter,
@@ -1154,10 +1187,7 @@ class TunnelManager:
                 tunnel_conn = await _dial_hop(
                     hop,
                     tunnel=conn,
-                    client_keys=_route_client_keys(
-                        target, hop if target.agent_path is not None else route_info,
-                    ),
-                    agent_path=target.agent_path,
+                    **_hop_auth(target, hop, route_info),
                     prompter=prompter if is_final else None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -1382,10 +1412,7 @@ class TunnelManager:
                 tunnel_conn = await _dial_hop(
                     hop,
                     tunnel=conn,
-                    client_keys=_route_client_keys(
-                        target, hop if target.agent_path is not None else route_info,
-                    ),
-                    agent_path=target.agent_path,
+                    **_hop_auth(target, hop, route_info),
                     prompter=prompter if is_final else None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -1512,6 +1539,12 @@ class TunnelManager:
 
         resolved_dir: str | None = None
         if target.bundle:
+            if target.agent_only:
+                key = route_agent_key(target, connection)
+                provision_env = dict(
+                    provision_env or {},
+                    COMPUTEMCP_SSH_PUBLIC_KEY=key.export_public_key().decode().strip(),
+                )
             # Deploy the shipped bundle over the live route, then run it from
             # the deploy directory.  The upload is skipped when the remote
             # content marker matches; explicit provision_command or

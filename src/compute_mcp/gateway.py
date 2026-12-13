@@ -93,6 +93,7 @@ from .tunnel import (
     TunnelError,
     TunnelManager,
     answers_ssh,
+    route_agent_key,
 )
 
 log = logging.getLogger("compute_mcp.gateway")
@@ -756,8 +757,7 @@ class BundleStageProvisioner:
             / job_id
         )
 
-    async def _stage_argv(self, action: str) -> list[str]:
-        connection = self._route_connection()
+    async def _stage_argv(self, action: str, connection: Any) -> list[str]:
         deploy_dir = self._deploy_dir
         if deploy_dir is None:
             if self._run is None:
@@ -775,14 +775,19 @@ class BundleStageProvisioner:
     async def _execute_with_env(
         self, action: str, env: Mapping[str, str], *, timeout: float | None = None
     ) -> dict[str, str]:
-        argv = await self._stage_argv(action)
+        connection = self._route_connection()
+        stage_env = dict(env)
+        if self.target.agent_only:
+            key = route_agent_key(self.target, connection)
+            stage_env["COMPUTEMCP_SSH_PUBLIC_KEY"] = key.export_public_key().decode().strip()
+        argv = await self._stage_argv(action, connection)
         command = " ".join(shlex.quote(part) for part in argv)
         runner = self._run or self.gateway.backend.run
         result = await _maybe_await(
             runner(
-                self._route_connection(),
+                connection,
                 command,
-                env=dict(env),
+                env=stage_env,
                 timeout=(
                     self.target.provision_timeout if timeout is None else timeout
                 ),
@@ -1482,7 +1487,7 @@ class Gateway:
             transport = None
         self._target(record.target)
         conn = await self.backend.job_connection(
-            target,
+            self._container_identity(target, tunnel),
             record.job_id,
             host,
             port,
@@ -3132,6 +3137,16 @@ class Gateway:
             await self.backend.disconnect(name)
             return self._target(name)
 
+    @staticmethod
+    def _container_identity(target: TargetConfig, tunnel: Any) -> TargetConfig:
+        """An agent-only bundle installs only the key accepted by its login."""
+        if not (target.bundle and target.agent_only):
+            return target
+        if tunnel is None:
+            raise TunnelError(f"target {target.name!r}: no route for agent-only login")
+        key = route_agent_key(target, tunnel.connection)
+        return dataclasses.replace(target, client_key_sha256=key.get_fingerprint())
+
     async def _open_container_conn(self, name: str, force_dedicated: bool = False):
         """Open the container SSH connection for a target.
 
@@ -3171,9 +3186,10 @@ class Gateway:
             connect_kwargs["provision_env"] = self._target_provision_env(target)
 
         async def attempt(host: str, port: int):
+            dial_target = self._container_identity(target, runtime.tunnel)
             if dedicated:
-                return await self.backend.open_connection(target, host, port)
-            return await self.backend.connection(target, host, port)
+                return await self.backend.open_connection(dial_target, host, port)
+            return await self.backend.connection(dial_target, host, port)
 
         async def dial():
             nonlocal target

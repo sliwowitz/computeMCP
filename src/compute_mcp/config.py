@@ -711,6 +711,7 @@ class TargetConfig:
     container_user: str | None = None
     client_key: str | None = None
     client_public_key: str | None = None
+    client_key_sha256: str | None = None
     # Omitted preserves legacy authentication; a socket or SSH_AUTH_SOCK opts in.
     agent_path: str | None = None
     known_hosts: str | None = None
@@ -817,13 +818,30 @@ class TargetConfig:
         """The target that declares this environment, None for a plain target."""
         return self.login if self.login != self.name else None
 
+    @property
+    def agent_only(self) -> bool:
+        """Use the target socket, not separate file or SSH alias identities."""
+        return (
+            (self.bundle is not None or self.client_key_sha256 is not None)
+            and self.agent_path not in (None, "none")
+            and not (self.client_key or self.client_public_key)
+        )
+
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
             raise ConfigError(f"target {self.name!r} enabled must be a boolean")
-        for name in ("client_public_key", "agent_path"):
+        for name in ("client_public_key", "agent_path", "client_key_sha256"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"target {self.name!r} {name} must be a non-empty string")
+        if self.client_key_sha256 is not None:
+            if not self.agent_only:
+                raise ConfigError(
+                    f"target {self.name!r} client_key_sha256 requires agent_path "
+                    "without client_key or client_public_key"
+                )
+            if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", self.client_key_sha256):
+                raise ConfigError(f"target {self.name!r} invalid client_key_sha256 fingerprint")
         if self.provision_command and self.transport.kind != "tunnel":
             raise ConfigError(
                 f"target {self.name!r} provision_command requires tunnel transport"
@@ -854,9 +872,9 @@ class TargetConfig:
                         f"target {self.name!r} bundle needs 'deploy-dir' or a "
                         "container 'storage-root' to derive it from"
                     )
-            if not (self.client_key or self.client_public_key):
+            if not (self.client_key or self.client_public_key or self.agent_only):
                 raise ConfigError(
-                    f"target {self.name!r} bundle requires 'client_key' or 'client_public_key'"
+                    f"target {self.name!r} bundle requires 'client_key', 'client_public_key' or 'agent_path'"
                 )
         if self.connect_command_mode not in ("on_failure", "always"):
             raise ConfigError(
@@ -1122,6 +1140,7 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
         container_user=value.get("container_user"),
         client_key=value.get("client_key"),
         client_public_key=value.get("client_public_key"),
+        client_key_sha256=value.get("client_key_sha256"),
         agent_path=value.get("agent_path"),
         known_hosts=value.get("known_hosts"),
         host_key_sha256=value.get("host_key_sha256"),
@@ -1714,7 +1733,7 @@ def _enabled_source(
     for key in ("enabled", "transport", "ssh_targets", "remote_host"):
         if path := sources.get(keys + (key,)):
             return path.resolve()
-    paths = {path.resolve() for key, path in sources.items() if key[:len(keys)] == keys}
+    paths = {path.resolve() for key, path in sources.items() if key[: len(keys)] == keys}
     if len(paths) != 1:
         raise ConfigError(f"ambiguous target {name!r}; declare enabled in one file first")
     return paths.pop()

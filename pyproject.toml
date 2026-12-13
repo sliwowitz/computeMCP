@@ -26,6 +26,7 @@ computeMCP-gateway = "compute_mcp.gateway:main"
 computeMCP-mcp = "compute_mcp.mcp_server:main"
 computeMCP-gatewayctl = "compute_mcp.control:main"
 computeMCP-handshake = "compute_mcp.handshake:main"
+computeMCP-vault-signer = "compute_mcp.vault_signer:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

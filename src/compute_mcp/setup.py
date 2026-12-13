@@ -784,12 +784,12 @@ def collect_target(wizard: Wizard, existing: set[str]) -> TargetAnswers:
             answers.client_key = ""
             answers.client_public_key = wizard.ask(
                 "Container public key path",
-                description="public key selecting the agent identity; required for bundle provisioning",
+                description="leave blank to provision with the key accepted by the login host",
                 required=False,
             )
             answers.agent_path = wizard.ask(
                 "SSH agent socket",
-                description="default socket; route aliases may override IdentityAgent",
+                description="socket used for authentication; omit the public key for agent-only login",
                 default="SSH_AUTH_SOCK",
             )
     else:
@@ -915,7 +915,7 @@ def collect_target(wizard: Wizard, existing: set[str]) -> TargetAnswers:
     if (
         answers.container_runtime
         and answers.transport == "tunnel"
-        and (answers.client_key or answers.client_public_key)
+        and (answers.client_key or answers.client_public_key or answers.agent_path not in (None, "none"))
     ):
         if wizard.confirm(
             "Should the gateway build and start this container?",

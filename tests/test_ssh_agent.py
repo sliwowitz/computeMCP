@@ -10,14 +10,27 @@ import shutil
 import socket
 import subprocess
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
+from compute_mcp import jobs
 from compute_mcp.bundle import BundleError, public_key_for
-from compute_mcp.config import BundleConfig, ConfigError, SSHConfig, TargetConfig, TransportConfig
+from compute_mcp.config import (
+    BundleConfig,
+    ConfigError,
+    SSHConfig,
+    TargetConfig,
+    TransportConfig,
+    parse_config,
+)
+from compute_mcp.gateway import BundleStageProvisioner, Gateway
 from compute_mcp.ssh_auth import AgentError, agent_socket, authentication_keys
 from compute_mcp.ssh_backend import SSHBackend, SSHError, connect_ssh, dial_route
-from compute_mcp.tunnel import _dial_hop, _resolve_route
+from compute_mcp.tunnel import TunnelError, _dial_hop, _resolve_route
+from test_config import base_raw
 
 LOCALHOST = "127.0.0.1"
 TEST_PORT = 22
@@ -68,7 +81,7 @@ def agent(tmp_path, monkeypatch):
 
 
 @asynccontextmanager
-async def login_server(key):
+async def login_server(key, offered_keys=None):
     """Accept one client key and provide a real server host key."""
 
     class Server(asyncssh.SSHServer):
@@ -79,6 +92,8 @@ async def login_server(key):
             return True
 
         def validate_public_key(self, username, offered):
+            if offered_keys is not None:
+                offered_keys.append(offered.public_data)
             return offered.public_data == key.public_data
 
         def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
@@ -544,7 +559,167 @@ def test_bundle_accepts_public_only_identity(tmp_path):
         public_key_for(target)
 
 
-@pytest.mark.parametrize("field", ["agent_path", "client_public_key"])
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_provision_and_dial_with_the_accepted_agent_key(agent, monkeypatch, tmp_path, pinned):
+    """The login rejects A. Only B belongs in the bundle and the container dial."""
+    path, add, _ = agent
+    first, first_file = add("first")
+    accepted, public = add("second")
+    public.unlink()
+    route_offers, container_offers, commands = [], [], []
+    async with (
+        login_server(accepted, route_offers) as (port, route_host),
+        login_server(accepted, container_offers) as (inner_port, inner_host),
+    ):
+        async def route_config(alias, ssh):
+            return (f"hostname {LOCALHOST}\nport {port}\nuser tester\n"
+                    f"identityfile {first_file}\nidentitiesonly yes\nidentityagent none")
+
+        async def deployed(connection, target):
+            return str(tmp_path)
+
+        async def provision(connection, command, timeout):
+            commands.append(command)
+            endpoint = f"ENDPOINT {LOCALHOST}:{inner_port}\n".encode()
+            return SimpleNamespace(exit_status=0, stdout=endpoint, stderr=b"")
+
+        monkeypatch.setattr("compute_mcp.tunnel._ssh_g", route_config)
+        monkeypatch.setattr("compute_mcp.bundle.ensure_deployed", deployed)
+        monkeypatch.setattr("compute_mcp.tunnel._run_bounded_command", provision)
+        config = parse_config(base_raw(
+            agent_path=path,
+            client_key_sha256=accepted.get_fingerprint() if pinned else None,
+            route_host_key_sha256=route_host.get_fingerprint(),
+            host_key_sha256=inner_host.get_fingerprint(),
+            bundle={"source": "computemcp-container"},
+            container={"runtime": "docker", "storage-root": str(tmp_path)},
+        ))
+        gateway = Gateway(config)
+        try:
+            await gateway._open_container_conn("hal")
+            assert route_offers[0] == (accepted if pinned else first).public_data
+            assert set(container_offers) == {accepted.public_data}
+            assert accepted.export_public_key().decode().strip() in commands[0]
+            assert first.export_public_key().decode().strip() not in commands[0]
+            assert config.targets["hal"].client_key_sha256 == (
+                accepted.get_fingerprint() if pinned else None
+            )
+        finally:
+            await gateway.backend.close_all()
+            if tunnel := gateway.runtimes["hal"].tunnel:
+                await tunnel.stop()
+
+
+async def test_slurm_stages_and_job_dial_use_only_the_login_key(agent, monkeypatch, tmp_path):
+    """A second key wins the login, supplies sbatch and is the only one offered inside."""
+    path, add, _ = agent
+    first, _ = add("first")
+    accepted, _ = add("second")
+    offered = []
+    async with (
+        login_server(accepted) as (port, login),
+        login_server(accepted, offered) as (inner_port, container),
+    ):
+        monkeypatch.setattr("compute_mcp.tunnel._ssh_g", AsyncMock(
+            return_value=f"hostname {LOCALHOST}\nport {port}\nuser tester"
+        ))
+        monkeypatch.setattr("compute_mcp.bundle.ensure_deployed", AsyncMock(return_value=str(tmp_path)))
+        config = parse_config(base_raw(
+            agent_path=path,
+            route_host_key_sha256=login.get_fingerprint(),
+            host_key_sha256=container.get_fingerprint(),
+            bundle={"source": "computemcp-slurm", "deploy-dir": str(tmp_path)},
+            slurm={"sbatch": {"nodes": 1}},
+        ))
+        target = config.targets["hal"]
+        gateway = Gateway(config, state_root=tmp_path)
+        record = jobs.JobRecord(
+            job_id=jobs.new_job_id(), request_id="request", owner_client_id="alpaka",
+            target=target.name, kind="private",
+        )
+        try:
+            await gateway.open_target(target.name)
+            submit = AsyncMock(return_value="SLURM_JOB_ID 123")
+            stage = BundleStageProvisioner(gateway, target, run=submit)
+            assert await stage.submit(record) == "123"
+            env = submit.await_args.kwargs["env"]
+            assert env["COMPUTEMCP_SSH_PUBLIC_KEY"] == accepted.export_public_key().decode().strip()
+
+            record.state = jobs.READY
+            record.relay_endpoint = f"{LOCALHOST}:{inner_port}"
+            conn = await gateway._job_connection(record)
+            assert set(offered) == {accepted.public_data}
+            assert await gateway._job_connection(record) is conn
+
+            # A different selector must not reuse a session under the old identity.
+            changed = replace(target, client_key_sha256=first.get_fingerprint())
+            host, local_port = await gateway.runtimes[target.name].tunnel.forward_job(
+                record.job_id, LOCALHOST, inner_port
+            )
+            with pytest.raises(SSHError, match="Permission denied"):
+                await gateway.backend.job_connection(changed, record.job_id, host, local_port)
+            assert conn.is_closed()
+        finally:
+            await gateway.stop()
+
+
+async def test_mux_gets_the_address_without_the_agent_cache_selector():
+    target = parse_config(base_raw(
+        agent_path="SSH_AUTH_SOCK", client_key_sha256="SHA256:" + "A" * 43,
+    )).targets["hal"]
+    mux = SimpleNamespace(open_stream=AsyncMock(side_effect=TunnelError("no stream")))
+    with pytest.raises(TunnelError, match="no stream"):
+        await SSHBackend().job_connection(target, "job", LOCALHOST, TEST_PORT, transport=mux)
+    mux.open_stream.assert_awaited_once_with("job", f"{LOCALHOST}:{TEST_PORT}")
+
+
+async def test_agent_only_login_honors_pubkey_authentication_no(monkeypatch):
+    monkeypatch.setattr("compute_mcp.tunnel._ssh_g", AsyncMock(
+        return_value=f"hostname {LOCALHOST}\npubkeyauthentication no\nidentityagent SSH_AUTH_SOCK"
+    ))
+    config = parse_config(base_raw(
+        agent_path="SSH_AUTH_SOCK", client_key_sha256="SHA256:" + "A" * 43,
+    ))
+    with pytest.raises(TunnelError, match="PubkeyAuthentication no"):
+        await Gateway(config).tunnels.open_route_connection(config.targets["hal"], "hal")
+
+
+async def test_agent_pin_never_falls_back(agent, monkeypatch):
+    """A missing or rejected pin must not offer a different, working key."""
+    path, add, command = agent
+    accepted, _ = add("accepted")
+    rejected, public = add("rejected")
+    offers = []
+    async with login_server(accepted, offers) as (port, host):
+        async def route_config(alias, ssh):
+            return f"hostname {LOCALHOST}\nport {port}\nuser tester"
+
+        monkeypatch.setattr("compute_mcp.tunnel._ssh_g", route_config)
+        config = parse_config(base_raw(
+            agent_path=path, client_key_sha256=rejected.get_fingerprint(),
+            route_host_key_sha256=host.get_fingerprint(), host_key_sha256=host.get_fingerprint(),
+        ))
+        target = config.targets["hal"]
+        gateway = Gateway(config)
+        with pytest.raises(TunnelError, match="Permission denied"):
+            await gateway.tunnels.open_route_connection(target, "hal")
+        assert set(offers) == {rejected.public_data}
+        command("-d", str(public))
+        with pytest.raises(SSHError, match="client_key_sha256"):
+            await gateway.backend._dial(target, LOCALHOST, port)
+        assert set(offers) == {rejected.public_data}
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"agent_path": "none"}, {"agent_path": "SSH_AUTH_SOCK", "client_key": "private"},
+    {"agent_path": "SSH_AUTH_SOCK", "client_public_key": "key.pub"},
+])
+def test_agent_pin_requires_an_exclusive_socket(options):
+    with pytest.raises(ConfigError, match="client_key_sha256"):
+        parse_config(base_raw(client_key_sha256="SHA256:" + "A" * 43, **options))
+
+
+@pytest.mark.parametrize("field", ["agent_path", "client_public_key", "client_key_sha256"])
 @pytest.mark.parametrize("value", ["", False, 42])
 def test_new_auth_fields_require_nonempty_strings(field, value):
     with pytest.raises(ConfigError):
