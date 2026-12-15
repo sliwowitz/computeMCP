@@ -357,6 +357,7 @@ or manual). Keys:
 | `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker. |
 | `gpus` | string array | Subset of `nvidia`, `amd`, `intel`. Missing device nodes are reported and skipped. |
 | `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. |
+| `shm-size` | string | Docker only, e.g. `"4g"`, applied at creation as `--shm-size`. |
 | `sandbox` | boolean | Informational flag; the helper reads the actual sandbox path. |
 | `build-location` | `"login"` or `"compute"` | Where the sandbox is built (see [section 1.7](#17-build-location)). |
 
@@ -432,6 +433,7 @@ array.
 | `COMPUTEMCP_IMAGE` | `container.image`. |
 | `COMPUTEMCP_GPU_VENDORS` | Comma-joined `container.gpus`. |
 | `COMPUTEMCP_HOST_HOME` | `container.host-home`. |
+| `COMPUTEMCP_SHM_SIZE` | Docker `container.shm-size`, only when configured. |
 | `COMPUTEMCP_SANDBOX` | `"true"` only if a container block exists and `sandbox = true`; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build-location` or literal `login`. |
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |

@@ -233,6 +233,8 @@ def _container_env_fields(target: TargetConfig) -> dict[str, str]:
             fields["COMPUTEMCP_CONTAINER_CPUS"] = str(container.cpus)
         if container.memory_mib is not None:
             fields["COMPUTEMCP_CONTAINER_MEMORY_MIB"] = str(container.memory_mib)
+    if container is not None and container.shm_size is not None:
+        fields["COMPUTEMCP_SHM_SIZE"] = container.shm_size
     if target.container is not None or target.bundle is not None:
         # The container sshd allows only its own login account (default
         # ``ubuntu``); the helper creates it and AllowUsers it.  The gateway

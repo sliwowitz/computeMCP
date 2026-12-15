@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 import textwrap
@@ -1189,6 +1190,22 @@ def test_container_block_parsed():
     assert ctr.gpus == ("nvidia", "amd")
     assert ctr.host_home == "/home/agent"
     assert ctr.sandbox is True
+
+
+def test_container_shm_size():
+    from compute_mcp.allocation import compute_plan
+    from compute_mcp.gateway import build_provision_env
+
+    raw = base_raw(container={"runtime": "docker", "shm-size": "4g"})
+    target = parse_config(raw).targets["hal"]
+    env = build_provision_env(target, compute_plan(target), (), ())
+    assert env["COMPUTEMCP_SHM_SIZE"] == "4g"
+
+
+@pytest.mark.parametrize("runtime, shm", [("apptainer", "4g"), ("docker", " "), ("docker", 4096)])
+def test_invalid_shm_size(runtime, shm):
+    with pytest.raises(ConfigError, match="shm.size"):
+        parse_config(base_raw(container={"runtime": runtime, "shm-size": shm}))
 
 
 def test_container_missing_is_none():

@@ -584,6 +584,7 @@ or compute node. `runtime` is the only required key.
 | `image` | optional | string | Container image reference to pull/use. Non-empty. | e.g. `"nvcr.io/nvidia/apptainer:2310"` | not set (no default; pass-through) |
 | `gpus` | optional | array of strings | GPU vendors the container can expose. Must be a subset of `nvidia`, `amd`, `intel`; duplicates are preserved in first-seen order. Empty means no GPU passthrough. | e.g. `["nvidia"]`, `["nvidia", "amd"]` | `()` (no GPU passthrough) |
 | `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. | e.g. `"/home/alice"` | not set (no default; pass-through) |
+| `shm-size` | optional | string | Docker only. Size of `/dev/shm` at creation. Recreate an existing container to apply a change. | e.g. `"4g"`, `"512m"` | runtime default |
 | `sandbox` | optional | bool | Enable sandbox mode (a writable image layer instead of a read-only run). | `true` / `false` | `false` |
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). `"compute-node"` is an accepted alias normalized to `"compute"`. | `"login"` / `"compute"` (alias `"compute-node"`) | `"login"` |
 | `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → one core |
@@ -620,7 +621,7 @@ not be taken by another target or environment.
 
 | Keyword | Type | Description | Default |
 |---|---|---|---|
-| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory` | as in `[container]` | Override the target's container. | the target's value |
+| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `shm-size` | as in `[container]` | Override the target's container. | the target's value |
 | `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
@@ -888,6 +889,7 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_IMAGE` | `container.image`, or `""`. |
 | `COMPUTEMCP_GPU_VENDORS` | `container.gpus` joined by `,`, or `""`. |
 | `COMPUTEMCP_HOST_HOME` | `container.host_home`, or `""`. |
+| `COMPUTEMCP_SHM_SIZE` | Docker `container.shm-size`, only when configured. |
 | `COMPUTEMCP_SANDBOX` | `"true"` iff a container exists and `sandbox` is true; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build_location` (normalised: `login`/`compute`), or `"login"`. |
 | `COMPUTEMCP_SSH_USER` | `container_login_user(target)` — the resolved container dial account. Emitted **only** when a container or bundle block is present. |

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+# SPDX-License-Identifier: ISC
 # computeMCP container runtime dispatcher.
 #
 # Actions: build | configure | update | start | stop | close | shell | fingerprint | endpoint
@@ -1256,6 +1259,9 @@ docker_create_container() {
         [ "$CONTAINER_CPUS" = 0 ] || ARGS+=(--cpus "$CONTAINER_CPUS")
     else
         ARGS+=(--cpus "$CPUS")
+    fi
+    if [ -n "${COMPUTEMCP_SHM_SIZE:-}" ]; then
+        ARGS+=(--shm-size "$COMPUTEMCP_SHM_SIZE")
     fi
     if has_vendor nvidia; then ARGS+=(--gpus all); fi
     local DEVICE GID

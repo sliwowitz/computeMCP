@@ -282,6 +282,7 @@ class ContainerConfig:
     build_location: str = "login"
     cpus: int | None = None
     memory_mib: int | None = None
+    shm_size: str | None = None
 
     def __post_init__(self) -> None:
         if self.runtime not in ("apptainer", "docker"):
@@ -289,10 +290,13 @@ class ContainerConfig:
                 f"container.runtime must be 'apptainer' or 'docker', "
                 f"got {self.runtime!r}"
             )
+        if self.shm_size is not None and self.runtime == "apptainer":
+            raise ConfigError("container.shm-size requires Docker")
         for label, value in (
             ("storage_root", self.storage_root),
             ("image", self.image),
             ("host_home", self.host_home),
+            ("shm-size", self.shm_size),
         ):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"container.{label} must be a non-empty string")
@@ -608,6 +612,7 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
             "build-location",
             "cpus",
             "memory",
+            "shm-size",
         }
     )
     if unknown:
@@ -625,6 +630,7 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
         build_location=value.get("build-location", "login"),
         cpus=_container_cpus(key, runtime, value.get("cpus")),
         memory_mib=_container_memory(key, runtime, value.get("memory")),
+        shm_size=value.get("shm-size"),
     )
 
 
@@ -1146,7 +1152,10 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
 # What an environment may set.  Everything else describes the machine or the
 # login and therefore comes from the target.
 _ENVIRONMENT_CONTAINER_KEYS = frozenset(
-    {"image", "gpus", "host-home", "sandbox", "build-location", "cpus", "memory"}
+    {
+        "image", "gpus", "host-home", "sandbox", "build-location",
+        "cpus", "memory", "shm-size",
+    }
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
     {"auto_connect", "enabled", "host_key_sha256", "idle_stop", "node_info"}

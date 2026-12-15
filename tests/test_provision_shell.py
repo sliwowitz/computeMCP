@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """End-to-end regression tests for the Slurm bundle shell helpers.
@@ -454,6 +455,7 @@ if [ "${SLURM_STRIP_JOB_ENV:-}" = 1 ]; then
         -u COMPUTEMCP_CONTAINER_RUNTIME -u COMPUTEMCP_IMAGE -u COMPUTEMCP_GPU_VENDORS
         -u COMPUTEMCP_BUILD_LOCATION -u COMPUTEMCP_CPUS_PER_NODE
         -u COMPUTEMCP_GPUS_PER_NODE -u COMPUTEMCP_MEMORY_PER_NODE_MIB
+        -u COMPUTEMCP_SHM_SIZE
         -u COMPUTEMCP_CONTAINER_PORT -u COMPUTEMCP_SSH_WAIT_SECONDS -u COMPUTEMCP_SSH_USER
         -u COMPUTEMCP_SSH_PUBLIC_KEY -u COMPUTEMCP_CPU_BIND -u COMPUTEMCP_SRUN_ARGS
         -u COMPUTEMCP_PROVISION_ENV
@@ -697,6 +699,7 @@ def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs):
     state_dir = storage / "casetest" / "state" / "jobs" / "default"
 
     env = _base_env("casetest", storage, container_port)
+    env["COMPUTEMCP_SHM_SIZE"] = "512m"
     env["COMPUTEMCP_FORWARD_PORT"] = str(forward_port)
     env["SLURM_STUB_LOG"] = str(workdir / "slurm.log")
     env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
@@ -742,6 +745,8 @@ def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs):
         settings = state_dir / "srun-casetest.settings"
         assert settings.exists()
         assert "COMPUTEMCP_PROVISION_ENV" in settings.read_text()
+        assert "COMPUTEMCP_SHM_SIZE=512m" in settings.read_text()
+        assert "--shm-size 512m" in (workdir / "docker.log").read_text()
         # The compute node may run the job step with HOME stripped, so the
         # settings file must carry the already-resolved ABSOLUTE storage root.
         # Read it back through bash's own parser to avoid depending on ``%q``
