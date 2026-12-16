@@ -786,6 +786,8 @@ class TargetConfig:
     # Seconds without a command or session after which an environment's
     # container is stopped.  0 never stops it.
     idle_stop: float = 0.0
+    # Operator access policy, independent of automatic connection at startup.
+    enabled: bool = True
 
     @property
     def environment_of(self) -> str | None:
@@ -793,6 +795,8 @@ class TargetConfig:
         return self.login if self.login != self.name else None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError(f"target {self.name!r} enabled must be a boolean")
         for name in ("client_public_key", "agent_path"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -1120,6 +1124,7 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
             value.get("connect_command_timeout"), "connect_command_timeout", 120.0
         ),
         connect_command_mode=value.get("connect_command_mode", "on_failure"),
+        enabled=value.get("enabled", True),
         auto_connect=bool(value.get("auto_connect", False)),
         connect_backoff_initial=_float(
             value.get("connect_backoff_initial"), "connect_backoff_initial", 1.0
@@ -1144,7 +1149,7 @@ _ENVIRONMENT_CONTAINER_KEYS = frozenset(
     {"image", "gpus", "host-home", "sandbox", "build-location", "cpus", "memory"}
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
-    {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}
+    {"auto_connect", "enabled", "host_key_sha256", "idle_stop", "node_info"}
 )
 # What an environment must not inherit: the commands and the key pin belong to
 # the target's own container, and a shared host home would join what the
@@ -1153,6 +1158,7 @@ _NOT_INHERITED = frozenset(
     {
         "environments",
         "auto_connect",
+        "enabled",
         "close_command",
         "connect_command",
         "connect_command_mode",
@@ -1667,6 +1673,55 @@ def _atomic_write(path: Path, text: str, mode: int | None = None) -> None:
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def _target_keys(target: TargetConfig) -> tuple[str, ...]:
+    """Address the declared table, not a flattened environment name."""
+    base = target.environment_of
+    if base is None:
+        return ("targets", target.name)
+    return ("targets", base, "environments", target.name[len(base) + 1 :])
+
+
+def _enabled_source(
+    sources: dict[tuple[str, ...], Path], keys: tuple[str, ...], name: str
+) -> Path:
+    """Keep the switch where declared, otherwise alongside the target's route."""
+    for key in ("enabled", "transport", "ssh_targets", "remote_host"):
+        if path := sources.get(keys + (key,)):
+            return path.resolve()
+    paths = {path.resolve() for key, path in sources.items() if key[:len(keys)] == keys}
+    if len(paths) != 1:
+        raise ConfigError(f"ambiguous target {name!r}; declare enabled in one file first")
+    return paths.pop()
+
+
+def set_target_enabled(config: GatewayConfig, name: str, enabled: bool) -> GatewayConfig:
+    """Persist access policy without changing client grants or reloading other settings."""
+    if name not in config.targets or not config.config_path:
+        raise ConfigError(f"target {name!r} needs a writable configuration")
+    target = config.targets[name]
+    keys = _target_keys(target)
+    raw, _, sources = _load_toml_files(Path(config.config_path))
+    if raw != config.raw or _table_at(raw, keys).get("enabled", True) is not target.enabled:
+        raise ConfigError("configuration changed; reload and retry")
+    if target.enabled is enabled:
+        return config
+
+    changed = replace(target, enabled=enabled)
+    path = _enabled_source(sources, keys, name)
+    original = path.read_bytes()
+    document = tomlkit.parse(original.decode())
+    _table_at(document, keys)["enabled"] = enabled
+    updated = document.as_string()
+    expected = tomllib.loads(original.decode())
+    _table_at(expected, keys)["enabled"] = enabled
+    if tomllib.loads(updated) != expected or path.read_bytes() != original:
+        raise ConfigError(f"cannot safely update enabled in {path}")
+    _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
+
+    _table_at(raw, keys)["enabled"] = enabled
+    return replace(config, raw=raw, targets={**config.targets, name: changed})
+
+
 def pin_host_key(config: GatewayConfig, target: TargetConfig, fingerprint: str) -> GatewayConfig:
     """Commit first trust to the file which opted in, never to a second key store."""
     if not config.config_path or not target.needs_host_key:
@@ -1708,11 +1763,9 @@ def _host_key_section(
     the policy but has a container, and so a host key, of its own: its pin goes
     into its own table, which a single file must declare.
     """
-    base = target.environment_of
-    if base is None:
-        keys = ("targets", target.name)
+    keys = _target_keys(target)
+    if target.environment_of is None:
         return keys, sources[keys + ("host_key_check",)].resolve()
-    keys = ("targets", base, "environments", target.name[len(base) + 1 :])
     files = {
         source.resolve()
         for leaf, source in sources.items()

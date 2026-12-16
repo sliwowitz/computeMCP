@@ -270,6 +270,7 @@ infrastructure detail, not an operator hint.
 | `node_info` | optional | array of strings | Free-form operator-authored hints about the system (unstructured; no fixed schema). Exposed to agents via `computeMCP_targets()` / `computeMCP_status()`. Use as a starting hypothesis only; verify actual hardware. | e.g. `["GPU nvidia A30", "x86 CPU", "100GbE"]` | `()` (no hints) |
 | `agent` | optional | array of tables | Ordered list of remote AI agents this target can delegate to. Each entry is an inline table with exactly the keys `agent` and `model`, both non-empty strings. List order is the retry priority order; an empty list means no remote agent. Unrelated to the SSH `user` account. | `[{ agent = "opencode", model = "qwen3.6-27b-fp8" }]` | `()` (no agent) |
 | `interactive_auth` | optional | bool | Whether the target requires interactive authentication (e.g. a second factor via `--2fa`). Targets with `interactive_auth` skip auto-connect, and a disconnected one refuses `exec`/session/file requests without dialing; connect it with `target-connect --2fa`. | `true` / `false` | `false` |
+| `enabled` | optional | bool | Allow gateway access. When false, even explicit and automatic connections are blocked; grants stay intact. | `true` / `false` | `true` |
 | `auto_connect` | optional | bool | Connect the target at gateway start rather than lazily on first use. Interaction rule: targets with `interactive_auth` are never auto-connected. | `true` / `false` | `false` |
 | `provision_command` | optional (conditionally mandatory — requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route (login) host** over the authenticated route connection, after the tunnel is opened and before the container is dialed; its first `host:port` token on stdout becomes the forwarded endpoint. Not run through a shell; each element is `shlex`-quoted. Use it for a custom provisioner instead of `[bundle]`. | e.g. `["/home/USER/.config/computeMCP-gateway/myTargetHost-provision.sh"]` | `()` (no provisioner) |
 | `provision_timeout` | optional | number (seconds) | Remote process-group deadline for `provision_command` (requires GNU `timeout` and Bash on the route host). | `900.0` | `900.0` |
@@ -623,6 +624,7 @@ not be taken by another target or environment.
 | `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
+| `enabled` | bool | Allow gateway access to this environment, independently of the parent. | `true` |
 | `auto_connect` | bool | Connect at gateway startup. | `false` |
 | `idle_stop` | number (seconds) | Stop the container after this time without a command, file transfer, or session. Work started in the background does not count as use. `0` never stops it. Ignored on Slurm targets. | `0` |
 
@@ -759,6 +761,7 @@ Global flags:
 Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
 `enrollments`, `approve <request_id>`, `deny <request_id>`,
 `client <name>`, `target-connect <target>`, `target-refresh <target>`,
+`target-disable <target>`, `target-enable <target>`, `client-revoke --fingerprint <fingerprint> <name>`,
 `target-stop <target>`, `target-open <target>`, `target-shared <target>`,
 `target-sbatch <target>`, `job-list [--target T]`, `job-status <job_id>`,
 `job-wait <job_id>`, `job-stop <job_id>`, `client-connect <name> [target]`,

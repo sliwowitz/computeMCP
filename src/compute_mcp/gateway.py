@@ -42,6 +42,7 @@ from .allocation import (
 )
 from .bundle import BundleError, ensure_deployed, public_key_for, resolve_deploy_dir
 from .config import (
+    ClientConfig,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -53,6 +54,7 @@ from .config import (
     load_config,
     parse_job_limits,
     pin_host_key,
+    set_target_enabled,
     validate_target_name,
 )
 from .enrollment import (
@@ -75,6 +77,7 @@ from .files import rename as files_rename
 from .files import stat as files_stat
 from .files import write as files_write
 from .mux import MuxError
+from .revocation import can_revoke, revoke_client, token_fingerprint
 from .sessions import (
     SessionError,
     SessionForbidden,
@@ -1045,7 +1048,7 @@ class _GatewayScheduler:
 
     async def query(self, slurm_job_id: str) -> str | None:
         record = self._gateway._find_record_by_slurm_id(slurm_job_id)
-        if record is None:
+        if record is None or not self._gateway._enabled(record.target):
             return None
         provisioner = self._gateway._provisioner_for_target(record.target)
         return await _maybe_await(provisioner.observe(slurm_job_id))
@@ -1059,7 +1062,7 @@ class _GatewayScheduler:
 
     async def find_by_token(self, token: str) -> str | None:
         for name, target in self._gateway.config.targets.items():
-            if not self._gateway._is_multijob(target):
+            if not target.enabled or not self._gateway._is_multijob(target):
                 continue
             try:
                 provisioner = self._gateway._provisioner_for_target(name)
@@ -1187,6 +1190,8 @@ class Gateway:
             name: TargetRuntime(name=name) for name in config.targets
         }
         self._locks: dict[str, asyncio.Lock] = {}
+        # Only transient exec/file operations; interactive shells belong to SessionManager.
+        self._operations: dict[asyncio.Task, tuple[str, str]] = {}
         self._watch_task: asyncio.Task | None = None
         self._environment_task: asyncio.Task | None = None
         self._stopping = False
@@ -1233,14 +1238,27 @@ class Gateway:
             new_targets[name] = dataclasses.replace(target, transport=transport)
         self.config = dataclasses.replace(self.config, targets=new_targets)
 
-    def _target(self, name: str) -> TargetConfig:
+    def _enabled(self, name: str) -> bool:
         target = self.config.targets.get(name)
-        if target is None:
+        return target is not None and target.enabled
+
+    def _target(self, name: str, grant: ClientConfig | None = None) -> TargetConfig:
+        if grant is not None and self.config.clients.get(grant.client_id) != grant:
+            raise ForbiddenTarget(name)
+        target = self.config.targets.get(name)
+        if target is None or not target.enabled:
             raise ForbiddenTarget(name)
         return target
 
     def _lock(self, name: str) -> asyncio.Lock:
         return self._locks.setdefault(name, asyncio.Lock())
+
+    @contextlib.asynccontextmanager
+    async def _locked_target(self, name: str, grant: ClientConfig | None = None):
+        """Do not act on a target or client grant withdrawn while waiting."""
+        self._target(name, grant)
+        async with self._lock(name):
+            yield self._target(name, grant)
 
     def _shared_lock(self, name: str) -> asyncio.Lock:
         return self._shared_locks.setdefault(name, asyncio.Lock())
@@ -1281,8 +1299,9 @@ class Gateway:
         return self.jobs
 
     def _provisioner_for_target(self, target: str) -> Any:
+        config = self._target(target)
         if self.provisioner_factory is not None:
-            return self.provisioner_factory(self._target(target))
+            return self.provisioner_factory(config)
         if self.provisioner is not None:
             return self.provisioner
         raise jobcore.JobError("no job provisioner is configured for this gateway")
@@ -1455,7 +1474,8 @@ class Gateway:
         else:
             host, port = self._job_endpoint(record, over_mux=False)
             transport = None
-        return await self.backend.job_connection(
+        self._target(record.target)
+        conn = await self.backend.job_connection(
             target,
             record.job_id,
             host,
@@ -1463,6 +1483,11 @@ class Gateway:
             generation=record.generation,
             transport=transport,
         )
+        # A concurrent disable may have swept the cache before this dial landed.
+        if not self._enabled(record.target):
+            await self.backend.disconnect_job(record.job_id, generation=record.generation)
+            raise ForbiddenTarget(record.target)
+        return conn
 
     async def _reattach_ready_jobs(self, name: str) -> None:
         """Recover active jobs after their route connection was re-established.
@@ -1655,22 +1680,21 @@ class Gateway:
             raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
         return record.job_id
 
-    async def _run_file_op(self, client: Client, job_id: str, op):
-        token = self._file_client.set(client)
-        try:
-            return await op(job_id)
-        except JobAccessError:
-            raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
-        finally:
-            self._file_client.reset(token)
+    async def _run_file_op(self, request: web.Request, job_id: str, op):
+        with self._file_client_context(request):
+            try:
+                return await op(job_id)
+            except JobAccessError:
+                raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
 
-    @contextlib.asynccontextmanager
-    async def _file_client_context(self, client: Client):
-        token = self._file_client.set(client)
-        try:
-            yield
-        finally:
-            self._file_client.reset(token)
+    @contextlib.contextmanager
+    def _file_client_context(self, request: web.Request):
+        with self._operation(request, request.query["target"]) as client:
+            token = self._file_client.set(client)
+            try:
+                yield
+            finally:
+                self._file_client.reset(token)
 
     def _file_job_id(self, client: Client, request: web.Request, body=None) -> str | None:
         """Resolve the per-request job id, or ``None`` for a legacy target.
@@ -1682,6 +1706,7 @@ class Gateway:
         if not target_name:
             raise web.HTTPBadRequest(text="'target' query parameter is required")
         client.require_target(target_name)
+        self._target(target_name)
         raw_job_id = self._request_job_id(request, body)
         if not self._file_is_job_scoped(target_name):
             if raw_job_id:
@@ -1744,7 +1769,7 @@ class Gateway:
         return relative
 
     def _endpoint(self, runtime: TargetRuntime) -> tuple[str, int]:
-        target = self.config.targets[runtime.name]
+        target = self._target(runtime.name)
         if target.transport.kind == "direct":
             # The gateway dials ``remote_host:remote_port`` itself.  A loopback
             # remote_host here therefore points at the gateway's OWN loopback,
@@ -1768,9 +1793,9 @@ class Gateway:
             self._ensure_jobs()
             self._start_job_monitor()
         for name, target in self.config.targets.items():
-            if target.auto_connect and not target.interactive_auth:
+            if target.enabled and target.auto_connect and not target.interactive_auth:
                 asyncio.create_task(self._safe_connect(name))
-            elif target.auto_connect:
+            elif target.enabled and target.auto_connect:
                 log.info(
                     "target %s: skipping auto-connect (interactive_auth requires "
                     "a second factor)",
@@ -1816,7 +1841,7 @@ class Gateway:
 
     async def _safe_connect(self, name: str) -> None:
         target = self.config.targets.get(name)
-        with contextlib.suppress(TunnelError, SSHError, HostKeyError, jobcore.JobError):
+        with contextlib.suppress(ForbiddenTarget, TunnelError, SSHError, HostKeyError, jobcore.JobError):
             if target is not None and self._is_multijob(target):
                 # auto_connect opens the route only: no submission, no container.
                 await self.open_target(name)
@@ -1841,6 +1866,7 @@ class Gateway:
             return
         for record in records:
             if record.target == name:
+                await self.files.close_job(record.job_id)
                 with contextlib.suppress(Exception):
                     await self._close_job_forward(record.job_id)
                 with contextlib.suppress(Exception):
@@ -1853,12 +1879,19 @@ class Gateway:
     def _job_poll_lock(self, job_id: str) -> asyncio.Lock:
         return self._job_poll_locks.setdefault(job_id, asyncio.Lock())
 
+    def _pollable(self, record: jobcore.JobRecord) -> bool:
+        return (
+            record.state != jobcore.TERMINAL
+            and bool(record.slurm_job_id)
+            and self._enabled(record.target)
+        )
+
     def _job_poll_interval(self) -> float | None:
         if self.job_store is None:
             return None
         has_active = False
         for record in self.job_store.scan():
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if not self._pollable(record):
                 continue
             has_active = True
             if record.state in _JOB_FAST_POLL_STATES:
@@ -1922,7 +1955,7 @@ class Gateway:
         """
         manager = self._ensure_jobs()
         for record in manager.store.scan():
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if not self._pollable(record):
                 continue
             await self._poll_one(record.job_id)
 
@@ -1971,7 +2004,7 @@ class Gateway:
         async with self._job_poll_lock(job_id):
             manager = self._ensure_jobs()
             record = manager.store.load_record(job_id)
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if not self._pollable(record):
                 return record
             last = self._job_last_polled.get(job_id)
             if (
@@ -2070,7 +2103,7 @@ class Gateway:
             # the registry/quota) and must never scancel an existing job.
             runtime = self.runtimes[name]
             reopened = False
-            async with self._lock(name):
+            async with self._locked_target(name) as target:
                 was_live = self._target_connected_live(target, runtime)
                 await self._open_slurm_route_locked(target, runtime, None)
                 reopened = not was_live and self._target_connected_live(
@@ -2080,7 +2113,7 @@ class Gateway:
             if reopened:
                 await self._reattach_ready_jobs(name)
             return runtime
-        async with self._lock(name):
+        async with self._locked_target(name) as target:
             runtime = self.runtimes[name]
             if runtime.state == "connected":
                 # A live target is by definition no longer awaiting a factor, so
@@ -2197,7 +2230,7 @@ class Gateway:
             return
         for name, runtime in self.runtimes.items():
             sibling = self.config.targets.get(name)
-            if runtime.restore and sibling and sibling.login == target.login:
+            if runtime.restore and sibling and sibling.enabled and sibling.login == target.login:
                 runtime.restore = False
                 asyncio.create_task(self._safe_connect(name))
 
@@ -2240,6 +2273,7 @@ class Gateway:
         *,
         overrides: dict[str, Any] | None = None,
         client: Client | None = None,
+        grant: ClientConfig | None = None,
     ) -> dict:
         """Connect a target, preserving the legacy non-Slurm behaviour.
 
@@ -2249,22 +2283,23 @@ class Gateway:
         available.  Automatic route opening likewise no longer provisions a
         shared container; that is what ``target-shared``/``target-connect`` do.
         """
-        target = self._target(name)
+        target = self._target(name, grant)
         if self._is_multijob(target):
             # Slurm: connect == open the route + get-or-create the shared job.
             # The response may be ``pending``; it does not promise container SSH.
-            result = await self.open_target(name, factor=factor)
+            result = await self.open_target(name, factor=factor, grant=grant)
             shared = await self.target_shared(
                 name,
                 client or self._operator_client(),
                 overrides=overrides,
+                grant=grant,
             )
             result.update(shared)
             result["state"] = self.runtimes[name].state
             result["route_state"] = result["state"]
             result["job_state"] = result["job"]["state"]
             return result
-        async with self._lock(name):
+        async with self._locked_target(name, grant) as target:
             runtime = self.runtimes[name]
             if runtime.state == "connected":
                 if overrides:
@@ -2322,6 +2357,7 @@ class Gateway:
         name: str,
         *,
         overrides: dict[str, Any] | None = None,
+        grant: ClientConfig | None = None,
     ) -> dict:
         """Refresh a target over its existing live connection.
 
@@ -2329,7 +2365,7 @@ class Gateway:
         the connection is gone, use ``target-open`` (multi-job Slurm route) or
         ``target-connect`` (legacy target) to establish a fresh one.
         """
-        target = self._target(name)
+        target = self._target(name, grant)
         if self._is_multijob(target):
             # Route-only refresh: keep the existing authenticated route and
             # reattach ready jobs.  It never scancels, so private and shared
@@ -2342,7 +2378,7 @@ class Gateway:
             shared = self._active_shared_record(name)
             result["shared_job_id"] = shared.job_id if shared else None
             return result
-        async with self._lock(name):
+        async with self._locked_target(name, grant) as target:
             runtime = self.runtimes[name]
             # Validate/resolve first.  A bad override must raise for a healthy
             # target without touching the tunnel, state or allocation.
@@ -2622,17 +2658,17 @@ class Gateway:
         result["warning"] = message
         return result
 
-    async def stop_target(self, name: str) -> dict:
-        target = self._target(name)
+    async def stop_target(self, name: str, *, grant: ClientConfig | None = None) -> dict:
+        target = self._target(name, grant)
         if self._is_multijob(target):
             # Slurm teardown detaches the route; cancellation is a job operation.
-            async with self._lock(name):
+            async with self._locked_target(name, grant):
                 await self._stop_locked(name)
             await self.backend.disconnect(name)
             await self._disconnect_jobs_for_target(name)
             await self.sessions.close_for_target(name, reason="target stopped")
             return self.public_status(name)
-        async with self._lock(name):
+        async with self._locked_target(name, grant):
             # Explicit stop and shutdown must still tear down local state if
             # the remote allocation cannot be released.
             try:
@@ -2643,6 +2679,17 @@ class Gateway:
         await self.backend.disconnect(name)
         await self.sessions.close_for_target(name, reason="target stopped")
         return self.runtimes[name].public(self.sessions.count_for_target(name))
+
+    async def _disable_locked(self, name: str) -> None:
+        """Cut gateway access without dialing a route or releasing a remote allocation."""
+        self.runtimes[name].needs_refresh = False
+        for task, (target, _) in self._operations.items():
+            if target == name:
+                task.cancel()
+        await self._stop_locked(name)
+        await self.backend.disconnect(name)
+        await self._disconnect_jobs_for_target(name)
+        await self.sessions.close_for_target(name, reason="target disabled")
 
     async def _run_close_command(self, name: str) -> None:
         """Run the target's trusted ``close_command`` on the live route.
@@ -2792,11 +2839,19 @@ class Gateway:
             runtime.active_requests -= 1
             runtime.last_used = asyncio.get_running_loop().time()
 
-    @contextlib.asynccontextmanager
-    async def _used_sftp(self, name: str, conn: Any):
-        with self._using(name):
-            async with self.backend.sftp_client(conn) as sftp:
-                yield sftp
+    @contextlib.contextmanager
+    def _operation(self, request: web.Request, name: str):
+        """Fence transient work after waits and allow immediate withdrawal."""
+        client = self._auth(request)
+        client.require_target(name)
+        self._target(name)
+        task = asyncio.current_task()
+        self._operations[task] = (name, client.client_id)
+        try:
+            with self._using(name):
+                yield client
+        finally:
+            self._operations.pop(task, None)
 
     async def _watch_environments(self) -> None:
         """Release environments that crashed or that nobody uses.
@@ -2810,7 +2865,7 @@ class Gateway:
             names = [
                 name
                 for name, target in self.config.targets.items()
-                if target.login
+                if target.enabled and target.login
                 and target.transport.kind != "direct"
                 and not self._is_multijob(target)
             ]
@@ -2854,7 +2909,7 @@ class Gateway:
         # Provisioning starts a stopped container and reports the port of a
         # restarted one, which may have changed.
         async with self._lock(name):
-            if runtime.tunnel is not tunnel:
+            if runtime.tunnel is not tunnel or not self._enabled(name):
                 return
             try:
                 await self._connect_locked(
@@ -2885,7 +2940,7 @@ class Gateway:
                 await asyncio.sleep(RECOVERY_POLL_SECONDS)
                 for name, runtime in list(self.runtimes.items()):
                     target = self.config.targets.get(name)
-                    if target is None or target.transport.kind == "direct":
+                    if target is None or not target.enabled or target.transport.kind == "direct":
                         continue
                     if runtime.state == "connected" and runtime.tunnel is not None:
                         if not runtime.tunnel.is_alive():
@@ -2926,7 +2981,7 @@ class Gateway:
         if target is not None and self._is_multijob(target):
             await self._disconnect_jobs_for_target(name)
         await self.sessions.close_for_target(name, reason="tunnel lost")
-        if reconnect:
+        if reconnect and runtime.needs_refresh:
             self._schedule_recovery(name, runtime)
 
     async def _reconnect_with_backoff(self, name: str) -> None:
@@ -2943,12 +2998,14 @@ class Gateway:
                 if self._stopping or self.runtimes.get(name) is not runtime:
                     return
                 target = self.config.targets.get(name)
-                if target is None:
+                if target is None or not target.enabled:
                     return
                 if runtime.state == "connected":
                     return
                 try:
                     await self.ensure_connected(name)
+                    return
+                except ForbiddenTarget:
                     return
                 except (TunnelError, SSHError, HostKeyError) as exc:
                     runtime.last_error = str(exc)
@@ -3170,7 +3227,7 @@ class Gateway:
             return False
         try:
             return self._endpoint(runtime) == (host, port)
-        except TunnelError:
+        except (ForbiddenTarget, TunnelError):
             return False
 
     async def _discard_dialed_conn(
@@ -3244,6 +3301,7 @@ class Gateway:
             else "direct"
         )
         async with self._lock(name):
+            self._target(name)
             connection = runtime.tunnel.connection if runtime.tunnel else None
             await self.tunnels.run_connect_command(
                 target, route, connection=connection, **connect_kwargs
@@ -3260,6 +3318,7 @@ class Gateway:
         status = self.runtimes[name].public(self.sessions.count_for_target(name))
         target = self.config.targets.get(name)
         if target is not None:
+            status["enabled"] = target.enabled
             status["environment_of"] = target.environment_of
             status["container_limits"] = (
                 {
@@ -3298,6 +3357,18 @@ class Gateway:
         new_config = load_config(path, token_file=self.config.token_file)
         return await self.apply_config(new_config)
 
+    def _refresh_auth(self) -> None:
+        self.auth = Authenticator(self.config.clients)
+        if self.quota is not None:
+            # Lowering a limit preserves existing jobs (the counts come from
+            # durable records) and blocks only new submissions above the limit.
+            self.quota.set_limits(
+                {
+                    client_id: dict(cfg.job_limits)
+                    for client_id, cfg in self.config.clients.items()
+                }
+            )
+
     async def apply_config(self, new_config: GatewayConfig) -> dict:
         """Atomically swap in a validated configuration.
 
@@ -3311,6 +3382,7 @@ class Gateway:
         the active configuration is retained.
         """
         validate_config_allocations(new_config)
+        previous = self.config.targets
         if self.transport_override:
             # Re-apply the test/debug transport override to the new config.
             saved = self.transport_override
@@ -3320,16 +3392,7 @@ class Gateway:
             self._apply_transport_override()
         else:
             self.config = new_config
-        self.auth = Authenticator(self.config.clients)
-        if self.quota is not None:
-            # Lowering a limit preserves existing jobs (the counts come from
-            # durable records) and blocks only new submissions above the limit.
-            self.quota.set_limits(
-                {
-                    client_id: dict(cfg.job_limits)
-                    for client_id, cfg in self.config.clients.items()
-                }
-            )
+        self._refresh_auth()
         if any(
             self._is_multijob(target) for target in self.config.targets.values()
         ):
@@ -3352,9 +3415,9 @@ class Gateway:
             if name not in self.runtimes:
                 self.runtimes[name] = TargetRuntime(name=name)
                 report["added"].append(name)
-                if target.auto_connect and not target.interactive_auth:
+                if target.enabled and target.auto_connect and not target.interactive_auth:
                     asyncio.create_task(self._safe_connect(name))
-                elif target.auto_connect:
+                elif target.enabled and target.auto_connect:
                     log.info(
                         "target %s: skipping auto-connect (interactive_auth "
                         "requires a second factor)",
@@ -3362,7 +3425,14 @@ class Gateway:
                     )
                 continue
             runtime = self.runtimes[name]
-            if self._target_changed(runtime, target):
+            if name in previous and previous[name].enabled != target.enabled:
+                report["changed"].append(name)
+                self._wake_job_monitor()
+                if not target.enabled:
+                    async with self._lock(name):
+                        if (current := self.config.targets.get(name)) and not current.enabled:
+                            await self._disable_locked(name)
+            elif target.enabled and self._target_changed(runtime, target):
                 runtime.needs_refresh = True
                 report["changed"].append(name)
                 if runtime.state == "connected":
@@ -3388,14 +3458,16 @@ class Gateway:
 
     async def _safe_refresh(self, name: str) -> None:
         target = self.config.targets.get(name)
-        if target is not None and target.interactive_auth:
+        if target is None or not target.enabled:
+            return
+        if target.interactive_auth:
             log.info(
                 "target %s: skipping automatic refresh (interactive_auth requires "
                 "a second factor)",
                 name,
             )
             return
-        with contextlib.suppress(TunnelError, SSHError, HostKeyError):
+        with contextlib.suppress(ForbiddenTarget, TunnelError, SSHError, HostKeyError):
             await self.refresh_target(name)
 
     # -- route/job service (shared by CLI, HTTP and MCP) -------------------
@@ -3495,6 +3567,7 @@ class Gateway:
         factor: str | None = None,
         *,
         overrides: dict[str, Any] | None = None,
+        grant: ClientConfig | None = None,
     ) -> dict:
         """Open or reuse the login route and reconcile jobs; never submits.
 
@@ -3502,11 +3575,11 @@ class Gateway:
         ``sbatch``, no container start, no job record).  Re-running it is
         idempotent and also refreshes the shared-job view from disk.
         """
-        target = self._target(name)
+        target = self._target(name, grant)
         if self._is_multijob(target):
             runtime = self.runtimes[name]
             reopened = False
-            async with self._lock(name):
+            async with self._locked_target(name, grant) as target:
                 was_live = self._target_connected_live(target, runtime)
                 await self._open_slurm_route_locked(target, runtime, factor)
                 reopened = not was_live and self._target_connected_live(
@@ -3525,6 +3598,7 @@ class Gateway:
         name: str,
         client: Client,
         *,
+        grant: ClientConfig | None = None,
         overrides: dict[str, Any] | None = None,
         parameters: Mapping[str, Any] | None = None,
         root_mode: str | None = None,
@@ -3535,7 +3609,7 @@ class Gateway:
         Requires an already open route; run ``target-open`` first (with
         ``--2fa`` when the target requires it).
         """
-        target = self._target(name)
+        target = self._target(name, grant)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
         self._require_live_route(name, "target-shared")
@@ -3558,9 +3632,11 @@ class Gateway:
                 manager.store.shared_lock, name, client.client_id
             )
             try:
+                self._target(name, grant)
                 existing = self._active_shared_record(name)
                 if existing is not None:
                     existing = await self.refresh_job_if_stale(existing.job_id)
+                    self._target(name, grant)
                     if existing.state == jobcore.TERMINAL:
                         existing = None
                 if existing is not None:
@@ -3585,7 +3661,7 @@ class Gateway:
                     root_mode=effective_root,
                     home=home,
                 )
-                record = await manager.submit(request)
+                record = await manager.submit(request, admit=lambda: self._target(name, grant))
                 self._wake_job_monitor()
                 result = self.public_status(name)
                 result["job"] = _public_job(record)
@@ -3599,6 +3675,7 @@ class Gateway:
         name: str,
         client: Client,
         *,
+        grant: ClientConfig | None = None,
         request_id: str | None = None,
         parameters: Mapping[str, Any] | None = None,
         overrides: dict[str, Any] | None = None,
@@ -3610,7 +3687,7 @@ class Gateway:
         Requires an already open route; run ``target-open`` first (with
         ``--2fa`` when the target requires it).
         """
-        target = self._target(name)
+        target = self._target(name, grant)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
@@ -3636,7 +3713,7 @@ class Gateway:
             root_mode=root_mode or target.root_mode,
             home=home,
         )
-        record = await manager.submit(request)
+        record = await manager.submit(request, admit=lambda: self._target(name, grant))
         self._wake_job_monitor()
         return _public_job(record)
 
@@ -3668,7 +3745,9 @@ class Gateway:
         record = manager.store.load_record(job_id)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, float(timeout))
-        while record.state not in (jobcore.READY, jobcore.TERMINAL):
+        while record.state not in (jobcore.READY, jobcore.TERMINAL) and self._enabled(
+            record.target
+        ):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
@@ -3724,6 +3803,7 @@ class Gateway:
 
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
         record = self._authorized_job(client, job_id)
+        self._target(record.target)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
         manager = self._ensure_jobs()
@@ -3746,6 +3826,23 @@ class Gateway:
                 text=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
+
+    async def h_target_access(self, request: web.Request) -> web.Response:
+        self._auth(request).require_admin()
+        name = request.match_info["target"]
+        enabled = request.match_info["action"] == "enable"
+        if name not in self.config.targets:
+            raise web.HTTPNotFound(text="unknown target")
+        async with self._lock(name):
+            self._auth(request).require_admin()
+            try:
+                self.config = set_target_enabled(self.config, name, enabled)
+            except OSError as exc:
+                raise ConfigError("cannot persist target access") from exc
+            if not enabled:
+                await self._disable_locked(name)
+            self._wake_job_monitor()
+            return web.json_response(self.public_status(name))
 
     async def h_list_targets(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -3855,12 +3952,13 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        grant = self.config.clients[client.client_id]
         body = await self._request_json(request)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
             await self.connect_target(
-                name, factor=factor, overrides=overrides, client=client
+                name, factor=factor, overrides=overrides, client=client, grant=grant
             )
         )
 
@@ -3868,6 +3966,7 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        grant = self.config.clients[client.client_id]
         if (
             name in self.config.targets
             and self._is_multijob(self.config.targets[name])
@@ -3884,7 +3983,7 @@ class Gateway:
             )
         overrides = self._body_overrides(body)
         return web.json_response(
-            await self.refresh_target(name, overrides=overrides)
+            await self.refresh_target(name, overrides=overrides, grant=grant)
         )
 
     async def h_preview(self, request: web.Request) -> web.Response:
@@ -3913,26 +4012,29 @@ class Gateway:
             and not client.is_admin
         ):
             raise web.HTTPForbidden(text="forbidden")
-        return web.json_response(await self.stop_target(name))
+        grant = self.config.clients[client.client_id]
+        return web.json_response(await self.stop_target(name, grant=grant))
 
     # -- route/job HTTP endpoints -----------------------------------------
     async def h_target_open(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        grant = self.config.clients[client.client_id]
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
         body = await self._request_json(request)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
-            await self.open_target(name, factor=factor, overrides=overrides)
+            await self.open_target(name, factor=factor, overrides=overrides, grant=grant)
         )
 
     async def h_target_shared(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        grant = self.config.clients[client.client_id]
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
         body = await self._request_json(request)
@@ -3946,6 +4048,7 @@ class Gateway:
             await self.target_shared(
                 name,
                 client,
+                grant=grant,
                 overrides=overrides,
                 parameters=self._body_parameters(body),
                 root_mode=self._body_root_mode(body),
@@ -3957,6 +4060,7 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        grant = self.config.clients[client.client_id]
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
         body = await self._request_json(request)
@@ -3969,6 +4073,7 @@ class Gateway:
             await self.target_sbatch(
                 name,
                 client,
+                grant=grant,
                 request_id=self._body_request_id(body),
                 parameters=self._body_parameters(body),
                 overrides=self._body_overrides(body),
@@ -3981,7 +4086,7 @@ class Gateway:
         client = self._auth(request)
         target = request.query.get("target")
         await self.refresh_jobs_if_stale(client, target)
-        return web.json_response({"jobs": self.list_jobs(client, target)})
+        return web.json_response({"jobs": self.list_jobs(self._auth(request), target)})
 
     async def h_get_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -3995,6 +4100,7 @@ class Gateway:
             record = await self.wait_job(record.job_id, timeout=timeout)
         else:
             record = await self.refresh_job_if_stale(record.job_id)
+        self._authorized_job(self._auth(request), job_id)
         return web.json_response(_public_job(record))
 
     async def h_cancel_job(self, request: web.Request) -> web.Response:
@@ -4003,16 +4109,24 @@ class Gateway:
         return web.json_response(await self.cancel_job(client, job_id))
 
     async def h_exec(self, request: web.Request) -> web.Response:
-        client = self._auth(request)
+        self._auth(request)
         body = await request.json()
+        client = self._auth(request)
         name = body.get("target")
         command = body.get("command")
         if not name or not isinstance(command, str):
             raise web.HTTPBadRequest(text="'target' and 'command' are required")
         client.require_target(name)
-        target = self.config.targets.get(name)
+        target = self._target(name)
+        timeout = body.get("timeout")
+        if timeout is None:
+            timeout = self.config.server.exec_timeout
+        env = body.get("env")
+        if env is not None and not isinstance(env, dict):
+            raise web.HTTPBadRequest(text="'env' must be an object of strings")
+        env = {str(k): str(v) for k, v in env.items()} if env else None
         raw_job_id = self._request_job_id(request, body)
-        if target is not None and self._is_multijob(target):
+        if self._is_multijob(target):
             # Slurm jobs are addressed explicitly (or the target's shared job
             # when omitted); exec never falls back to the target-keyed legacy
             # container cache.
@@ -4036,15 +4150,8 @@ class Gateway:
                 )
             target, conn = await self._connection_provider(name)
             job_scoped = False
-        timeout = body.get("timeout")
-        if timeout is None:
-            timeout = self.config.server.exec_timeout
-        env = body.get("env")
-        if env is not None and not isinstance(env, dict):
-            raise web.HTTPBadRequest(text="'env' must be an object of strings")
-        env = {str(k): str(v) for k, v in env.items()} if env else None
         try:
-            with self._using(name):
+            with self._operation(request, name):
                 result = await self.backend.run(
                     conn,
                     command,
@@ -4070,11 +4177,12 @@ class Gateway:
 
     # sessions
     async def h_session_create(self, request: web.Request) -> web.Response:
-        client = self._auth(request)
+        self._auth(request)
         body = await request.json()
         name = body.get("target")
         if not name:
             raise web.HTTPBadRequest(text="'target' is required")
+        client = self._auth(request)
         client.require_target(name)
         target = self._target(name)
         raw_job_id = self._request_job_id(request, body)
@@ -4110,6 +4218,13 @@ class Gateway:
         finally:
             if token is not None:
                 self._session_client.reset(token)
+        # A session opening across a policy change missed the teardown sweep.
+        try:
+            self._auth(request).require_target(name)
+            self._target(name)
+        except (web.HTTPUnauthorized, ForbiddenTarget):
+            await self.sessions.close(session.id, owner=None, reason="access withdrawn")
+            raise
         return web.json_response(
             {
                 "session_id": session.id,
@@ -4161,37 +4276,41 @@ class Gateway:
             }
         )
 
-    async def h_session_write(self, request: web.Request) -> web.Response:
+    def _session_owner(self, request: web.Request, body: dict) -> str:
         client = self._auth(request)
+        session = self._session_for_job_check(client, request, body)
+        client.require_target(session.target)
+        self._target(session.target)
+        return client.client_id
+
+    async def h_session_write(self, request: web.Request) -> web.Response:
+        self._auth(request)
         body = await request.json()
         data = body.get("data", "")
-        self._session_for_job_check(client, request, body)
         written = await self.sessions.write(
-            request.match_info["session"], client.client_id, data
+            request.match_info["session"], self._session_owner(request, body), data
         )
         return web.json_response({"written": written})
 
     async def h_session_read(self, request: web.Request) -> web.Response:
-        client = self._auth(request)
+        self._auth(request)
         body = {}
         if request.can_read_body:
             with contextlib.suppress(Exception):
                 body = await request.json()
         max_bytes = int(body.get("max_bytes", 0))
         wait = float(body.get("wait", 0) or 0)
-        self._session_for_job_check(client, request, body)
         result = await self.sessions.read(
-            request.match_info["session"], client.client_id, max_bytes, wait=wait
+            request.match_info["session"], self._session_owner(request, body), max_bytes, wait=wait
         )
         return web.json_response(result)
 
     async def h_session_resize(self, request: web.Request) -> web.Response:
-        client = self._auth(request)
+        self._auth(request)
         body = await request.json()
-        self._session_for_job_check(client, request, body)
         await self.sessions.resize(
             request.match_info["session"],
-            client.client_id,
+            self._session_owner(request, body),
             int(body["columns"]),
             int(body["rows"]),
         )
@@ -4216,6 +4335,9 @@ class Gateway:
             "targets": sorted(self.config.targets) if cfg.allow_all else list(cfg.targets),
             "job_limits": dict(cfg.job_limits),
             "session_count": self.sessions.count_for_client(cfg.client_id),
+            "can_revoke": can_revoke(self.config, cfg),
+            "token_fingerprint": token_fingerprint(cfg),
+            "sessions": self.sessions.list(client_id=cfg.client_id),
         }
 
     async def h_list_clients(self, request: web.Request) -> web.Response:
@@ -4226,13 +4348,7 @@ class Gateway:
         """
         client = self._auth(request)
         client.require_admin()
-        clients = []
-        for cfg in self.config.clients.values():
-            item = self._client_public(cfg)
-            digest = cfg.token_sha256.split(":", 1)[-1]
-            item["token_fingerprint"] = "sha256:" + digest[:12]
-            item["sessions"] = self.sessions.list(client_id=cfg.client_id)
-            clients.append(item)
+        clients = [self._client_public(cfg) for cfg in self.config.clients.values()]
         return web.json_response({"clients": clients})
 
     async def h_get_client(self, request: web.Request) -> web.Response:
@@ -4242,11 +4358,23 @@ class Gateway:
         cfg = self.config.clients.get(name)
         if cfg is None:
             raise web.HTTPNotFound(text="unknown client")
-        item = self._client_public(cfg)
-        digest = cfg.token_sha256.split(":", 1)[-1]
-        item["token_fingerprint"] = "sha256:" + digest[:12]
-        item["sessions"] = self.sessions.list(client_id=cfg.client_id)
-        return web.json_response(item)
+        return web.json_response(self._client_public(cfg))
+
+    async def h_client_revoke(self, request: web.Request) -> web.Response:
+        self._auth(request).require_admin()
+        body = await self._request_json(request)
+        self._auth(request).require_admin()
+        name = request.match_info["client"]
+        self.config = revoke_client(self.config, name, body.get("token_fingerprint"))
+        self._refresh_auth()
+        for record in self.enrollments.list_pending():
+            if record.client_id == name:
+                self.enrollments.drop(record.request_id)
+        for task, (_, owner) in self._operations.items():
+            if owner == name:
+                task.cancel()
+        closed = await self.sessions.close_all_for_client(name, reason="client revoked")
+        return web.json_response({"client": name, "revoked": True, "closed": closed})
 
     async def h_client_sessions(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -4498,13 +4626,14 @@ class Gateway:
         if not target_name:
             raise web.HTTPBadRequest(text="'target' query parameter is required")
         client.require_target(target_name)
+        self._auth(request).require_target(target_name)
         target, conn = await self._connection_provider(target_name)
-        owned = target.connect_mode == "dedicated"
         try:
-            async with self._used_sftp(target_name, conn) as sftp:
-                yield sftp
+            with self._operation(request, target_name):
+                async with self.backend.sftp_client(conn) as sftp:
+                    yield sftp
         finally:
-            if owned:
+            if target.connect_mode == "dedicated":
                 await self.backend.close_connection(conn)
 
     async def h_file_stat(self, request: web.Request) -> web.Response:
@@ -4514,7 +4643,7 @@ class Gateway:
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.stat(j, path)
+                    request, job_id, lambda j: self.files.stat(j, path)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
@@ -4526,7 +4655,7 @@ class Gateway:
         job_id = self._file_job_id(client, request)
         if job_id is not None:
             entries = await self._run_file_op(
-                client, job_id, lambda j: self.files.list_dir(j, path)
+                request, job_id, lambda j: self.files.list_dir(j, path)
             )
             return web.json_response({"path": path, "entries": entries})
         async with self._sftp_session(client, request) as sftp:
@@ -4536,59 +4665,52 @@ class Gateway:
         client = self._auth(request)
         path = request.query["path"]
         encoding = request.query.get("encoding")
-        target_name = request.query.get("target")
         job_id = self._file_job_id(client, request)
         if encoding == "stream":
             # Stream raw bytes without buffering or round-tripping through JSON.
             if job_id is not None:
-                return await self._stream_job_file(client, request, job_id, path)
-            client.require_target(target_name)
-            target, conn = await self._connection_provider(target_name)
-            owned = target.connect_mode == "dedicated"
-            try:
-                async with self._used_sftp(target_name, conn) as sftp:
-                    info = await files_stat(sftp, path)
-                    if info["type"] != "file":
-                        raise web.HTTPBadRequest(text="not a regular file")
-                    resp = web.StreamResponse(
-                        headers={
-                            "Content-Type": "application/octet-stream",
-                            "Content-Disposition": f'attachment; filename="{posixpath.basename(path)}"',
-                        }
+                return await self._stream_job_file(request, job_id, path)
+            target_name = request.query.get("target")
+            async with self._sftp_session(client, request) as sftp:
+                info = await files_stat(sftp, path)
+                if info["type"] != "file":
+                    raise web.HTTPBadRequest(text="not a regular file")
+                resp = web.StreamResponse(
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Disposition": f'attachment; filename="{posixpath.basename(path)}"',
+                    }
+                )
+                if info.get("size") is not None:
+                    resp.content_length = info["size"]
+                try:
+                    await resp.prepare(request)
+                    async with sftp.open(path, "rb") as handle:
+                        while True:
+                            chunk = await handle.read(262144)
+                            if not chunk:
+                                break
+                            await resp.write(chunk)
+                    await resp.write_eof()
+                except (ConnectionResetError, BrokenPipeError) as exc:
+                    # A client that aborts a download closes the transport
+                    # under us (TCP RST or EPIPE). aiohttp's
+                    # ClientConnectionResetError subclasses the stdlib
+                    # ConnectionResetError, so this covers both; the bare
+                    # stdlib errors cover older aiohttp versions. This is
+                    # ordinary client behaviour, not a server fault.
+                    log.debug(
+                        "file read aborted: client disconnected mid-stream "
+                        "target=%s path=%s (%s)",
+                        target_name,
+                        path,
+                        type(exc).__name__,
                     )
-                    if info.get("size") is not None:
-                        resp.content_length = info["size"]
-                    try:
-                        await resp.prepare(request)
-                        async with sftp.open(path, "rb") as handle:
-                            while True:
-                                chunk = await handle.read(262144)
-                                if not chunk:
-                                    break
-                                await resp.write(chunk)
-                        await resp.write_eof()
-                    except (ConnectionResetError, BrokenPipeError) as exc:
-                        # A client that aborts a download closes the transport
-                        # under us (TCP RST or EPIPE). aiohttp's
-                        # ClientConnectionResetError subclasses the stdlib
-                        # ConnectionResetError, so this covers both; the bare
-                        # stdlib errors cover older aiohttp versions. This is
-                        # ordinary client behaviour, not a server fault.
-                        log.debug(
-                            "file read aborted: client disconnected mid-stream "
-                            "target=%s path=%s (%s)",
-                            target_name,
-                            path,
-                            type(exc).__name__,
-                        )
-                        return resp
                     return resp
-            finally:
-                if owned:
-                    await self.backend.close_connection(conn)
+                return resp
         if job_id is not None:
             data, info = await self._run_file_op(
-                client, job_id, lambda j: self.files.read(j, path)
+                request, job_id, lambda j: self.files.read(j, path)
             )
         else:
             async with self._sftp_session(client, request) as sftp:
@@ -4606,9 +4728,9 @@ class Gateway:
         )
 
     async def _stream_job_file(
-        self, client: Client, request: web.Request, job_id: str, path: str
+        self, request: web.Request, job_id: str, path: str
     ) -> web.Response:
-        async with self._file_client_context(client):
+        with self._file_client_context(request):
             try:
                 info = await self.files.stat(job_id, path)
                 if info["type"] != "file":
@@ -4653,7 +4775,7 @@ class Gateway:
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.write(j, path, content)
+                    request, job_id, lambda j: self.files.write(j, path, content)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
@@ -4673,7 +4795,7 @@ class Gateway:
         job_id = self._file_job_id(client, request)
         if job_id is not None:
             result = await self._run_file_op(
-                client,
+                request,
                 job_id,
                 lambda j: self.files.upload(
                     j, path, request.content, append=append, parents=parents
@@ -4722,7 +4844,7 @@ class Gateway:
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.mkdir(j, path)
+                    request, job_id, lambda j: self.files.mkdir(j, path)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
@@ -4736,7 +4858,7 @@ class Gateway:
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.remove(j, path)
+                    request, job_id, lambda j: self.files.remove(j, path)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
@@ -4749,7 +4871,7 @@ class Gateway:
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client,
+                    request,
                     job_id,
                     lambda j: self.files.rename(
                         j, body["source"], body["destination"]
@@ -4769,7 +4891,7 @@ class Gateway:
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.chmod(j, body["path"], mode)
+                    request, job_id, lambda j: self.files.chmod(j, body["path"], mode)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
@@ -4793,6 +4915,7 @@ class Gateway:
         router.add_post("/v1/targets/{target}/refresh", self.h_refresh)
         router.add_post("/v1/targets/{target}/preview", self.h_preview)
         router.add_post("/v1/targets/{target}/stop", self.h_stop)
+        router.add_post("/v1/targets/{target}/{action:enable|disable}", self.h_target_access)
         router.add_get("/v1/jobs", self.h_list_jobs)
         router.add_get("/v1/jobs/{job_id}", self.h_get_job)
         router.add_post("/v1/jobs/{job_id}/cancel", self.h_cancel_job)
@@ -4807,6 +4930,7 @@ class Gateway:
         router.add_post("/v1/reload", self.h_reload)
         router.add_get("/v1/clients", self.h_list_clients)
         router.add_get("/v1/clients/{client}", self.h_get_client)
+        router.add_post("/v1/clients/{client}/revoke", self.h_client_revoke)
         router.add_get("/v1/clients/{client}/sessions", self.h_client_sessions)
         router.add_delete("/v1/clients/{client}/sessions", self.h_client_sessions_close)
         router.add_post("/v1/enroll", self.h_enroll_create)

@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Several container environments behind the SSH login of one target.
@@ -18,6 +19,7 @@ import asyncssh
 import pytest
 
 from compute_mcp import gateway as gateway_module
+from compute_mcp.auth import ForbiddenTarget
 from compute_mcp.config import (
     ConfigError,
     append_client,
@@ -412,6 +414,28 @@ async def test_login_closes_with_the_last_environment(machine, make_gateway):
     assert not machine.containers
     await until(lambda: machine.open_logins == 0)
     assert len(machine.connections) == 1
+
+
+async def test_disabled_environment_stays_off_when_a_sibling_recovers(
+    machine, make_gateway, config_file
+):
+    gateway = await make_gateway()
+    for name in ("host.a", "host.b"):
+        await gateway.connect_target(name)
+    config_file.write_text(config_file.read_text().replace(
+        "[targets.host.environments.a]", "[targets.host.environments.a]\nenabled = false"
+    ))
+    await gateway.reload()
+    assert machine.open_logins == 1
+    assert set(machine.containers) == {"host.a", "host.b"}
+    assert await run(gateway, "host.b") == "host.b"
+    machine.connections[0].abort()
+    await until(lambda: len(machine.connections) == 2)
+    await until(lambda: gateway.runtimes["host.b"].state == "connected")
+    assert await run(gateway, "host.b") == "host.b"
+    with pytest.raises(ForbiddenTarget):
+        await run(gateway, "host.a")
+    assert gateway.runtimes["host.a"].state == "disconnected"
 
 
 async def test_stopping_or_refreshing_one_keeps_commands_of_another(

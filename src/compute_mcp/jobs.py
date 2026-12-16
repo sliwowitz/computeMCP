@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Durable job registry, quota reservation and crash-consistent recovery.
@@ -1497,14 +1498,18 @@ class JobManager:
 
     # -- submission ---------------------------------------------------------
 
-    async def submit(self, request: JobRequest) -> JobRecord:
-        """Reserve, persist intent and submit once (idempotent by request id)."""
+    async def submit(
+        self, request: JobRequest, *, admit: Callable[[], object] | None = None
+    ) -> JobRecord:
+        """Submit once; an optional admission check may raise after lock waits."""
         if not isinstance(request, JobRequest):
             raise TypeError("submit() expects a JobRequest")
         await self.ensure_reconciled()
         signature = _request_signature_of(request)
 
         async with self._submit_lock:
+            if admit is not None:
+                admit()
             existing = self.store.find_by_request_id(
                 request.request_id, request.client_id
             )
@@ -1528,12 +1533,20 @@ class JobManager:
                 created_at=self._now(),
                 updated_at=self._now(),
             )
+
+            def persist() -> None:
+                # The grant can change while waiting for the quota lock. A
+                # refusal here still rolls the reservation back, before intent.
+                if admit is not None:
+                    admit()
+                self._persist_intent(record, request)
+
             await self.quota.reserve(
                 record.owner_client_id,
                 record.target,
                 record.kind,
                 job_id,
-                persist=lambda: self._persist_intent(record, request),
+                persist=persist,
             )
 
         # The reservation and intent are durable; submission happens outside

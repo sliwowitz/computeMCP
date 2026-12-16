@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Constant-time bearer-token authentication and per-client ACLs."""
@@ -49,7 +50,7 @@ class Client:
         return self.job_limits.get(target, DEFAULT_JOB_LIMIT)
 
     def require_admin(self) -> None:
-        if not self.allow_all:
+        if not self.is_admin:
             raise ForbiddenTarget("*")
 
     def may_access(self, target: str) -> bool:

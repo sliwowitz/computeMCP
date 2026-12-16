@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Persistent PTY session manager.
@@ -92,7 +93,9 @@ class SessionManager:
     async def close_for_target(self, target: str, reason: str = "tunnel lost") -> None:
         for session_id, session in list(self._sessions.items()):
             if session.target == target:
-                await self.close(session_id, owner=None, reason=reason)
+                # A concurrent client revocation can remove the next session.
+                with contextlib.suppress(SessionNotFound):
+                    await self.close(session_id, owner=None, reason=reason)
 
     async def close_for_job(self, job_id: str, reason: str = "job stopped") -> int:
         """Close only sessions bound to *job_id*; other jobs keep running."""

@@ -13,10 +13,13 @@ Examples::
     computeMCP-gatewayctl clients
     computeMCP-gatewayctl client alpaka
     computeMCP-gatewayctl target-refresh hal
+    computeMCP-gatewayctl target-disable hal
+    computeMCP-gatewayctl target-enable hal
     computeMCP-gatewayctl client-refresh alpaka
     computeMCP-gatewayctl client-connect alpaka
     computeMCP-gatewayctl client-stop alpaka
     computeMCP-gatewayctl client-kill alpaka
+    computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab alpaka
     computeMCP-gatewayctl reload
 """
 
@@ -39,6 +42,7 @@ from .config import (
     default_config_path,
     load_config,
     parse_job_limits,
+    validate_target_name,
 )
 from .factor import FactorPromptError, prompt_factor
 
@@ -221,6 +225,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("client", help="show one client")
     p.add_argument("name")
 
+    p = sub.add_parser("client-revoke", help="revoke an enrollment and close its sessions")
+    p.add_argument("name", type=validate_target_name)
+    p.add_argument("--fingerprint", required=True, help="token fingerprint shown by 'client NAME'")
+
     p = sub.add_parser("target-connect", help="connect a target")
     p.add_argument("target")
     p.add_argument(
@@ -259,8 +267,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="preview the allocation without connecting (no allocation)",
     )
-    p = sub.add_parser("target-stop", help="stop a target")
-    p.add_argument("target")
+    for name, help_ in (
+        ("target-stop", "stop a target"),
+        ("target-disable", "block access to a target without revoking client grants"),
+        ("target-enable", "restore access to a disabled target"),
+    ):
+        p = sub.add_parser(name, help=help_)
+        p.add_argument("target", type=validate_target_name)
 
     p = sub.add_parser(
         "target-open", help="open or reuse a target's login route (never submits)"
@@ -610,6 +623,16 @@ async def _run(args: argparse.Namespace) -> int:
                 f"/v1/jobs/{urllib.parse.quote(args.job_id)}/cancel",
             )
             _emit_job(args, body)
+        elif cmd in ("target-enable", "target-disable"):
+            action = cmd.removeprefix("target-")
+            body = await control.request("POST", f"/v1/targets/{args.target}/{action}")
+            _emit(args, body, lambda b: f"{b['name']} -> {_access(b)}")
+        elif cmd == "client-revoke":
+            body = await control.request(
+                "POST", f"/v1/clients/{args.name}/revoke",
+                json_body={"token_fingerprint": args.fingerprint},
+            )
+            _emit(args, body, lambda b: f"revoked {b['client']}; closed {b['closed']} session(s)")
         elif cmd.startswith("client-"):
             await _client_action(args, control, config, cmd[len("client-"):])
         else:
@@ -912,13 +935,18 @@ def _emit_preview(args, body: dict) -> None:
     print(provision_env.get("COMPUTEMCP_SRUN_ARGS", ""))
 
 
+def _access(target: dict) -> str:
+    """Keep operator access policy distinct from the current connection state."""
+    return "enabled" if target.get("enabled", True) else "disabled"
+
+
 def _emit_status(args, body: dict) -> None:
     if args.json:
         print(json.dumps(body, indent=2))
         return
     print(
         f"{'TARGET':<17} {'STATE':<13} {'ROUTE':<13} {'LOCAL':<7} "
-        f"{'SHARING':<10} {'NODE_INFO':<41} {'AGENT':<29} CLIENTS"
+        f"{'SHARING':<10} {'NODE_INFO':<41} {'AGENT':<29} CLIENTS ACCESS"
     )
     for t in body["targets"]:
         node_info = ", ".join(t.get("node_info") or []) or "-"
@@ -933,7 +961,7 @@ def _emit_status(args, body: dict) -> None:
         print(
             f"{t['name']:<17} {t['state']:<13} {t.get('active_route') or '-':<13} "
             f"{t.get('local_port') or '-':<7} {t.get('sharing', 'unknown'):<10} "
-            f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0)}"
+            f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0):<7} {_access(t)}"
         )
 
 

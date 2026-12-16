@@ -471,9 +471,12 @@ plaintext token in the tokens file).
 | `client-refresh <name> [target]` | Refresh live connections for a client's targets; targets without a live connection refuse |
 | `client-stop <name> [target]` | Stop a client's targets |
 | `client-kill <name>` | Close all of a client's sessions |
+| `client-revoke --fingerprint <fingerprint> <name>` | Remove an enrollment and close its sessions (admin) |
 | `target-connect <target>` | Connect a target (allocation defaults, or `--set` overrides); accepts `--2fa`. On a multi-job Slurm target this opens the route and gets or creates the shared job |
 | `target-refresh <target>` | Re-apply retained/`--set` settings over an existing live connection, recreating the allocation. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect` |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs |
+| `target-disable <target>` | Persistently block gateway access to a target (admin) |
+| `target-enable <target>` | Allow access again without connecting (admin) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; no `--2fa` |
 | `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; no `--2fa` |
@@ -489,6 +492,42 @@ plaintext token in the tokens file).
 `client*` and the all-clients `sessions` view require an admin
 (`targets = ["*"]`) token; other clients receive `403`. Token values and full
 hashes are never returned, only a short `sha256:` fingerprint.
+
+### Gateway access controls
+
+Enable, disable and revoke require the same admin privileges as enrollment
+approval. Currently `targets = ["*"]` grants those privileges even remotely.
+Give agents explicit target names instead.
+
+```bash
+computeMCP-gatewayctl target-disable build
+computeMCP-gatewayctl target-enable build
+computeMCP-gatewayctl client worker
+computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab worker
+```
+
+**Stop** allows the next request to reconnect.
+**Disable** writes `enabled = false` to the target TOML, closes the gateway
+route and sessions, and blocks reconnection across reloads and restarts.
+Environments have independent switches. Disable does not run the remote stop
+hook or cancel jobs. To release resources first, use `target-stop` for a
+legacy allocation or `job-stop` for each multi-job Slurm allocation.
+Disabled jobs show cached status only. Enable preserves grants without
+dialing; `auto_connect` still applies at the next startup.
+
+**Revoke** removes a non-admin client from the main configuration. Supply
+the fingerprint shown by `client` so a stale selection cannot revoke a
+replacement credential. This supports standard enrollments with hashes in a
+separate `[tokens]` table, not inline tokens or split client definitions.
+The ACL is removed first; if cleanup of the inactive hash fails, the gateway
+logs a warning. Avoid concurrent manual edits to these files. Revocation
+does not delete job records or homes. Do not reuse a client ID for a different
+person: it retains ownership of existing jobs and data.
+
+Both cutoffs interrupt matching exec and file requests and close managed
+shells. They cannot undo work already accepted by the remote system or
+guarantee that detached processes stop. After a timeout, check `status` or
+`clients` before retrying.
 
 ### Second factor (`--2fa`)
 
@@ -822,6 +861,7 @@ GET    /v1/targets
 GET    /v1/targets/{target}
 POST   /v1/targets/{target}/open | /shared | /sbatch
 POST   /v1/targets/{target}/connect | /refresh | /stop | /preview
+POST   /v1/targets/{target}/enable | /disable # admin
 GET    /v1/jobs ; GET /v1/jobs/{job_id}
 POST   /v1/jobs/{job_id}/cancel
 POST   /v1/exec
@@ -830,6 +870,7 @@ GET|DELETE /v1/sessions/{session}
 POST   /v1/sessions/{session}/write | /read | /resize
 POST   /v1/reload                          # admin: re-read config + tokens
 GET    /v1/clients ; GET /v1/clients/{name} # admin: token/ACL/sessions
+POST   /v1/clients/{name}/revoke            # admin: {"token_fingerprint":"sha256:…"}
 GET    /v1/clients/{name}/sessions          # admin
 DELETE /v1/clients/{name}/sessions          # admin: close its sessions
 GET    /v1/files/stat|list|read ; PUT /v1/files/write|upload
