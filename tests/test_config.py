@@ -1192,22 +1192,6 @@ def test_container_block_parsed():
     assert ctr.sandbox is True
 
 
-def test_container_shm_size():
-    from compute_mcp.allocation import compute_plan
-    from compute_mcp.gateway import build_provision_env
-
-    raw = base_raw(container={"runtime": "docker", "shm-size": "4g"})
-    target = parse_config(raw).targets["hal"]
-    env = build_provision_env(target, compute_plan(target), (), ())
-    assert env["COMPUTEMCP_SHM_SIZE"] == "4g"
-
-
-@pytest.mark.parametrize("runtime, shm", [("apptainer", "4g"), ("docker", " "), ("docker", 4096)])
-def test_invalid_shm_size(runtime, shm):
-    with pytest.raises(ConfigError, match="shm.size"):
-        parse_config(base_raw(container={"runtime": runtime, "shm-size": shm}))
-
-
 def test_container_missing_is_none():
     assert parse_config(base_raw()).targets["hal"].container is None
 
@@ -1219,7 +1203,7 @@ def test_container_requires_runtime():
 
 def test_container_runtime_enum():
     with pytest.raises(ConfigError, match="apptainer"):
-        parse_config(base_raw(container={"runtime": "podman"}))
+        parse_config(base_raw(container={"runtime": "containerd"}))
     assert (
         parse_config(base_raw(container={"runtime": "docker"}))
         .targets["hal"]

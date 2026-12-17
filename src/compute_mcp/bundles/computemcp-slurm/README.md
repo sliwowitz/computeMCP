@@ -13,7 +13,7 @@ and starts the container directly on the route node.
 | File | Role |
 | --- | --- |
 | `computemcp-provision.sh` | Login-node entry point: `submit`, `observe`, `attach`, `cancel`, `detach`, `teardown`, legacy `provision`, `stop`, `close`, `shell`, `status` |
-| `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker` |
+| `computemcp-container.sh` | Runtime dispatcher for `apptainer`, `docker` and `podman` |
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy; dials the relay registered for a `job_id` |
@@ -37,10 +37,13 @@ image, or path is hardcoded either way.
 ## Login-node requirements
 
 Slurm client tools (`sbatch`, `squeue`, `scancel`, `srun`), Bash, `flock`,
-`python3` (3.8 or newer), and the selected runtime (`apptainer` or `docker`).
+`python3` (3.8 or newer), and the selected runtime (`apptainer`, `docker` or `podman`).
 The Apptainer configure step uses `python3` on the login node, so Python 3
 remains a login node requirement even though the argument bridge itself is pure
 Bash.  Compute nodes need the same runtime and `python3`.
+
+For rootless Podman and NVIDIA CDI prerequisites, see
+[Podman provisioning](../../../../docs/provisioning.md#podman).
 
 ### Apptainer prerequisites
 
@@ -101,7 +104,7 @@ ntasks-per-node = 1
 cpu-bind = "none"
 
 [targets.example.container]
-runtime = "apptainer"          # or "docker"
+runtime = "apptainer"          # or "docker" / "podman"
 storage-root = "/scratch/agent/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]              # subset of nvidia, amd, intel
@@ -130,9 +133,9 @@ values.
 
 | `[targets.X.container]` key | Behavior |
 | --- | --- |
-| `runtime` | Selects the Apptainer or Docker code path |
+| `runtime` | Selects Apptainer, Docker or Podman |
 | `storage-root` | Base for the system state, sandbox, and home directories |
-| `image` | Base image; `docker://` for Apptainer, plain reference for Docker |
+| `image` | Base image; `docker://` for Apptainer, plain reference for Docker/Podman |
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
 | `host-home` | Directory whose `.ssh/authorized_keys` the container trusts |
 | `sandbox` | Informational request flag; the helper reads the actual path |

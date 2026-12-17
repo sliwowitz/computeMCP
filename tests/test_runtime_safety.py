@@ -8,21 +8,26 @@ import subprocess
 import pytest
 from test_provision_shell import (
     CONTAINER,
+    DOCKER_STUB,
     PROVISION,
     _base_env,
     _cleanup,
     _free_port,
     _published_port,
+    _write_stub,
     stubs as stubs,
 )
 
 TARGET = "runtime-test"
 
 
-@pytest.fixture(params=("docker",))
+@pytest.fixture(params=("docker", "podman"))
 def runtime_env(request, tmp_path, stubs):
     """Record the actual executable used; never invoke an installed runtime."""
     runtime = request.param
+    if runtime == "podman":
+        stub = DOCKER_STUB.replace("printf 'docker %s\\n'", "printf 'podman %s\\n'")
+        _write_stub(stubs.direct.bin / "podman", stub)
     env = _base_env(TARGET, tmp_path / "storage", _free_port())
     env.update(
         COMPUTEMCP_CONTAINER_RUNTIME=runtime,

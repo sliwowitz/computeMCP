@@ -269,7 +269,7 @@ class ContainerConfig:
     whose login nodes are x86-64) and requires Slurm.  ``"compute-node"`` is an
     accepted alias and is normalized to ``"compute"``.
 
-    ``cpus`` and ``memory_mib`` limit a Docker container; ``0`` means no limit
+    ``cpus`` and ``memory_mib`` limit a Docker or Podman container; ``0`` means no limit
     and ``None`` leaves the helper's default.
     """
 
@@ -282,24 +282,37 @@ class ContainerConfig:
     build_location: str = "login"
     cpus: int | None = None
     memory_mib: int | None = None
+    oom_score_adj: int | None = None
     shm_size: str | None = None
+    memory_swap: str | None = None
 
     def __post_init__(self) -> None:
-        if self.runtime not in ("apptainer", "docker"):
+        if self.runtime not in ("apptainer", "docker", "podman"):
             raise ConfigError(
-                f"container.runtime must be 'apptainer' or 'docker', "
+                f"container.runtime must be 'apptainer', 'docker' or 'podman', "
                 f"got {self.runtime!r}"
             )
+        if self.oom_score_adj is not None:
+            if self.runtime != "podman":
+                raise ConfigError("container.oom-score-adj requires Podman")
+            score = self.oom_score_adj
+            if not isinstance(score, int) or isinstance(score, bool) or not -1000 <= score <= 1000:
+                raise ConfigError("container.oom-score-adj must be an integer from -1000 to 1000")
         if self.shm_size is not None and self.runtime == "apptainer":
-            raise ConfigError("container.shm-size requires Docker")
+            raise ConfigError("container.shm-size requires Docker or Podman")
+        if self.memory_swap is not None and self.runtime == "apptainer":
+            raise ConfigError("container.memory-swap requires Docker or Podman")
         for label, value in (
             ("storage_root", self.storage_root),
             ("image", self.image),
             ("host_home", self.host_home),
             ("shm-size", self.shm_size),
+            ("memory-swap", self.memory_swap),
         ):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"container.{label} must be a non-empty string")
+        if self.memory_mib == 0 and self.memory_swap not in (None, "0", "-1"):
+            raise ConfigError("container.memory-swap requires a finite memory limit")
         if self.gpus:
             vendors = tuple(dict.fromkeys(self.gpus))
             if not all(isinstance(v, str) for v in vendors):
@@ -612,7 +625,9 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
             "build-location",
             "cpus",
             "memory",
+            "oom-score-adj",
             "shm-size",
+            "memory-swap",
         }
     )
     if unknown:
@@ -630,15 +645,17 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
         build_location=value.get("build-location", "login"),
         cpus=_container_cpus(key, runtime, value.get("cpus")),
         memory_mib=_container_memory(key, runtime, value.get("memory")),
+        oom_score_adj=value.get("oom-score-adj"),
         shm_size=value.get("shm-size"),
+        memory_swap=value.get("memory-swap"),
     )
 
 
 def _container_cpus(key: str, runtime: str, value: object) -> int | None:
     if value is None:
         return None
-    if runtime != "docker":
-        raise ConfigError(f"{key} cpus requires runtime = 'docker'")
+    if runtime not in ("docker", "podman"):
+        raise ConfigError(f"{key} cpus requires Docker or Podman")
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ConfigError(f"{key} cpus must be a number of cores, or 0 for no limit")
     return value
@@ -649,8 +666,8 @@ def _container_memory(key: str, runtime: str, value: object) -> int | None:
 
     if value is None:
         return None
-    if runtime != "docker":
-        raise ConfigError(f"{key} memory requires runtime = 'docker'")
+    if runtime not in ("docker", "podman"):
+        raise ConfigError(f"{key} memory requires Docker or Podman")
     if value == "0" or (value == 0 and not isinstance(value, bool)):
         return 0
     return parse_memory_mib(value, where=f"{key} memory")
@@ -768,7 +785,7 @@ class TargetConfig:
     # ``allocation`` are the defaults and the single/multi-node policies;
     # ``slurm`` holds the manual sbatch/srun options and their optional
     # calculated-value mappings; ``container`` describes the development
-    # container runtime (apptainer/docker).  Each is optional: a target without
+    # container runtime (apptainer/docker/podman).  Each is optional: a target without
     # a Slurm allocation simply has no such block, as before.
     node: NodeConfig | None = None
     allocation: AllocationConfig | None = None
@@ -1154,7 +1171,7 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
 _ENVIRONMENT_CONTAINER_KEYS = frozenset(
     {
         "image", "gpus", "host-home", "sandbox", "build-location",
-        "cpus", "memory", "shm-size",
+        "cpus", "memory", "oom-score-adj", "shm-size", "memory-swap",
     }
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(

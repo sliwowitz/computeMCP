@@ -362,6 +362,13 @@ case "$CMD" in
                     *State.Running*)
                         if [ -f "$(ctr_dir "$NAME")/running" ]; then echo true; else echo false; fi
                         ;;
+                    *State.Status*)
+                        DIR="$(ctr_dir "$NAME")"
+                        if [ -f "$DIR/running" ]; then echo running
+                        elif [ -f "$DIR/banner.pid" ]; then echo exited
+                        else echo created
+                        fi
+                        ;;
                     *) echo "$NAME" ;;
                 esac
                 exit 0
@@ -394,6 +401,7 @@ case "$CMD" in
         exit 0
         ;;
     cp) exit 0 ;;
+    update) exit "${DOCKER_STUB_UPDATE_EXIT:-0}" ;;
     start)
         NAME="$1"
         PORT="${COMPUTEMCP_CONTAINER_PORT:-2222}"
@@ -455,7 +463,7 @@ if [ "${SLURM_STRIP_JOB_ENV:-}" = 1 ]; then
         -u COMPUTEMCP_CONTAINER_RUNTIME -u COMPUTEMCP_IMAGE -u COMPUTEMCP_GPU_VENDORS
         -u COMPUTEMCP_BUILD_LOCATION -u COMPUTEMCP_CPUS_PER_NODE
         -u COMPUTEMCP_GPUS_PER_NODE -u COMPUTEMCP_MEMORY_PER_NODE_MIB
-        -u COMPUTEMCP_SHM_SIZE
+        -u COMPUTEMCP_MEMORY_SWAP -u COMPUTEMCP_SHM_SIZE -u COMPUTEMCP_OOM_SCORE_ADJ
         -u COMPUTEMCP_CONTAINER_PORT -u COMPUTEMCP_SSH_WAIT_SECONDS -u COMPUTEMCP_SSH_USER
         -u COMPUTEMCP_SSH_PUBLIC_KEY -u COMPUTEMCP_CPU_BIND -u COMPUTEMCP_SRUN_ARGS
         -u COMPUTEMCP_PROVISION_ENV
@@ -682,7 +690,8 @@ def _base_env(system: str, storage_root: Path, port: int) -> dict:
 # --- tests -----------------------------------------------------------------
 
 
-def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs):
+@pytest.mark.parametrize("runtime", ("docker", "podman"))
+def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs, runtime):
     """Slurm present: sbatch is invoked and the relay port is the endpoint.
 
     The stub scheduler background-launches the batch script (like a fast
@@ -699,7 +708,13 @@ def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs):
     state_dir = storage / "casetest" / "state" / "jobs" / "default"
 
     env = _base_env("casetest", storage, container_port)
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = runtime
     env["COMPUTEMCP_SHM_SIZE"] = "512m"
+    if runtime == "podman":
+        _write_stub(
+            stubs.slurm.bin / "podman",
+            DOCKER_STUB.replace("printf 'docker %s\\n'", "printf 'podman %s\\n'"),
+        )
     env["COMPUTEMCP_FORWARD_PORT"] = str(forward_port)
     env["SLURM_STUB_LOG"] = str(workdir / "slurm.log")
     env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
@@ -745,8 +760,9 @@ def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs):
         settings = state_dir / "srun-casetest.settings"
         assert settings.exists()
         assert "COMPUTEMCP_PROVISION_ENV" in settings.read_text()
+        assert f"COMPUTEMCP_CONTAINER_RUNTIME={runtime}" in settings.read_text()
         assert "COMPUTEMCP_SHM_SIZE=512m" in settings.read_text()
-        assert "--shm-size 512m" in (workdir / "docker.log").read_text()
+        assert f"{runtime} start " in (workdir / "docker.log").read_text()
         # The compute node may run the job step with HOME stripped, so the
         # settings file must carry the already-resolved ABSOLUTE storage root.
         # Read it back through bash's own parser to avoid depending on ``%q``
@@ -795,6 +811,8 @@ def test_slurm_job_start_resources_settings_when_env_is_stripped(tmp_path, stubs
     state_dir = storage / "striptest" / "state" / "jobs" / "default"
 
     env = _base_env("striptest", storage, container_port)
+    env["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "1024"
+    env["COMPUTEMCP_MEMORY_SWAP"] = "1024m"
     env["COMPUTEMCP_FORWARD_PORT"] = str(forward_port)
     env["SLURM_STRIP_JOB_ENV"] = "1"
     env["SLURM_STUB_LOG"] = str(workdir / "slurm.log")
@@ -824,6 +842,7 @@ def test_slurm_job_start_resources_settings_when_env_is_stripped(tmp_path, stubs
         settings = state_dir / "srun-striptest.settings"
         assert settings.exists()
         assert settings.read_text(), settings
+        assert "export COMPUTEMCP_MEMORY_SWAP=1024m\n" in settings.read_text()
         assert result.returncode == 0, (
             f"provision exited {result.returncode}\n"
             f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -844,6 +863,7 @@ def test_slurm_job_start_resources_settings_when_env_is_stripped(tmp_path, stubs
         docker_log = workdir / "docker.log"
         assert docker_log.exists()
         assert "\ndocker start " in docker_log.read_text(), docker_log.read_text()
+        assert "--memory-swap 1024m" in docker_log.read_text()
     finally:
         teardown()
 
@@ -3232,10 +3252,15 @@ def test_docker_create_uses_the_configured_limits(
             {"COMPUTEMCP_CONTAINER_MEMORY_MIB": "65536"},
             "--memory 65536m --memory-swap 131072m",
         ),
+        (
+            {"COMPUTEMCP_CONTAINER_MEMORY_MIB": "65536", "COMPUTEMCP_MEMORY_SWAP": "64g"},
+            "--memory 65536m --memory-swap 64g",
+        ),
+        ({"COMPUTEMCP_MEMORY_SWAP": "20g"}, "--memory-swap 20g"),
         # ``docker update --cpus 0`` would change nothing.
         ({"COMPUTEMCP_CONTAINER_CPUS": "0"}, f"--cpus {os.cpu_count()}"),
     ],
-    ids=["not-configured", "same", "cpus", "memory", "no-limit"],
+    ids=["not-configured", "same", "cpus", "memory", "no-swap", "swap-only", "no-limit"],
 )
 def test_docker_existing_container_gets_changed_limits(tmp_path, stubs, limits, update):
     """A container is kept, so a changed limit has to reach the existing one."""

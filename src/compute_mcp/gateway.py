@@ -224,7 +224,7 @@ def _container_env_fields(target: TargetConfig) -> dict[str, str]:
         "COMPUTEMCP_BUILD_LOCATION": (
             container.build_location if container is not None else "login"
         ),
-        # Limits of a Docker container.  In a Slurm job the allocation decides.
+        # Docker/Podman limits. In a Slurm job the allocation decides.
         "COMPUTEMCP_CONTAINER_CPUS": "",
         "COMPUTEMCP_CONTAINER_MEMORY_MIB": "",
     }
@@ -233,8 +233,12 @@ def _container_env_fields(target: TargetConfig) -> dict[str, str]:
             fields["COMPUTEMCP_CONTAINER_CPUS"] = str(container.cpus)
         if container.memory_mib is not None:
             fields["COMPUTEMCP_CONTAINER_MEMORY_MIB"] = str(container.memory_mib)
+    if container is not None and container.oom_score_adj is not None:
+        fields["COMPUTEMCP_OOM_SCORE_ADJ"] = str(container.oom_score_adj)
     if container is not None and container.shm_size is not None:
         fields["COMPUTEMCP_SHM_SIZE"] = container.shm_size
+    if container is not None and container.memory_swap is not None:
+        fields["COMPUTEMCP_MEMORY_SWAP"] = container.memory_swap
     if target.container is not None or target.bundle is not None:
         # The container sshd allows only its own login account (default
         # ``ubuntu``); the helper creates it and AllowUsers it.  The gateway

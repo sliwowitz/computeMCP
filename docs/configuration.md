@@ -574,24 +574,27 @@ partial GPU/CPU override conflicts with `multi-node = "full"`.
 ## 12. `[targets.<name>.container]`
 
 Describes the development-container runtime the gateway provisions. Present
-when the gateway manages a container (apptainer or docker) on the login
+when the gateway manages a container (apptainer, docker or podman) on the login
 or compute node. `runtime` is the only required key.
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
-| `runtime` | required (when this block is present) | string | Container runtime used to provision the development environment. | `"apptainer"` / `"docker"` | required |
+| `runtime` | required (when this block is present) | string | Container runtime used to provision the development environment. | `"apptainer"` / `"docker"` / `"podman"` | required |
 | `storage-root` | optional | string | Storage root visible to both login and compute nodes where apptainer pulls or caches its container. Non-empty. | e.g. `"/scratch/aaa/computemcp"` | not set (no default; pass-through) |
 | `image` | optional | string | Container image reference to pull/use. Non-empty. | e.g. `"nvcr.io/nvidia/apptainer:2310"` | not set (no default; pass-through) |
 | `gpus` | optional | array of strings | GPU vendors the container can expose. Must be a subset of `nvidia`, `amd`, `intel`; duplicates are preserved in first-seen order. Empty means no GPU passthrough. | e.g. `["nvidia"]`, `["nvidia", "amd"]` | `()` (no GPU passthrough) |
 | `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. | e.g. `"/home/alice"` | not set (no default; pass-through) |
-| `shm-size` | optional | string | Docker only. Size of `/dev/shm` at creation. Recreate an existing container to apply a change. | e.g. `"4g"`, `"512m"` | runtime default |
+| `oom-score-adj` | optional | integer | Podman only. Adjust the kernel's OOM victim preference at container creation. Higher values make the workload more expendable. | -1000 to 1000 | Podman default |
+| `shm-size` | optional | string | Docker/Podman only. Size of `/dev/shm` at creation. Recreate an existing container to apply a change. | e.g. `"4g"`, `"512m"` | runtime default |
+| `memory-swap` | optional | string | Docker/Podman only. Total RAM + swap limit; equal to the effective RAM limit disables swap. Applied at creation and refresh. See [swap limits](provisioning.md#podman). | e.g. `"16g"`; `"-1"` unlimited swap; `"0"` unset, not disabled | native runtime behavior |
 | `sandbox` | optional | bool | Enable sandbox mode (a writable image layer instead of a read-only run). | `true` / `false` | `false` |
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). `"compute-node"` is an accepted alias normalized to `"compute"`. | `"login"` / `"compute"` (alias `"compute-node"`) | `"login"` |
-| `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → one core |
-| `memory` | optional | string | Memory a Docker container may use, in the units of `node.memory`. `"0"` means no limit. Same scope as `cpus`. | e.g. `"64G"`, `"0"` | not set → 20 GiB |
+| `cpus` | optional | integer | Cores a Docker or Podman container may use. `0` means no limit. Ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | allocation, otherwise one core |
+| `memory` | optional | string | Memory a Docker or Podman container may use, in the units of `node.memory`. `"0"` means no limit. Same scope as `cpus`. | e.g. `"64G"`, `"0"` | allocation, otherwise 20 GiB |
 
 A changed `cpus` or `memory` reaches an existing container at its next start.
-Removing the key keeps the container's current limit.
+Removing the key keeps Docker's current limit. Podman reapplies the allocation
+or default on restart. Both approximate a cleared limit with the host capacity.
 
 Unknown keys under `[targets.<name>.container]` are a load error. This block
 alone (no node/allocation/slurm) still makes `_env_configured` true so the
@@ -621,7 +624,7 @@ not be taken by another target or environment.
 
 | Keyword | Type | Description | Default |
 |---|---|---|---|
-| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `shm-size` | as in `[container]` | Override the target's container. | the target's value |
+| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `oom-score-adj`, `shm-size`, `memory-swap` | as in `[container]` | Override the target's container. | the target's value |
 | `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
@@ -889,7 +892,9 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_IMAGE` | `container.image`, or `""`. |
 | `COMPUTEMCP_GPU_VENDORS` | `container.gpus` joined by `,`, or `""`. |
 | `COMPUTEMCP_HOST_HOME` | `container.host_home`, or `""`. |
-| `COMPUTEMCP_SHM_SIZE` | Docker `container.shm-size`, only when configured. |
+| `COMPUTEMCP_OOM_SCORE_ADJ` | Podman `container.oom-score-adj`, only when configured. |
+| `COMPUTEMCP_SHM_SIZE` | Docker/Podman `container.shm-size`, only when configured. |
+| `COMPUTEMCP_MEMORY_SWAP` | Docker/Podman `container.memory-swap`, only when configured. |
 | `COMPUTEMCP_SANDBOX` | `"true"` iff a container exists and `sandbox` is true; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build_location` (normalised: `login`/`compute`), or `"login"`. |
 | `COMPUTEMCP_SSH_USER` | `container_login_user(target)` — the resolved container dial account. Emitted **only** when a container or bundle block is present. |

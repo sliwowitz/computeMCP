@@ -52,7 +52,7 @@ source = "computemcp-container"
 # provision-env = ["module load apptainer"] # one shell line per array entry
 
 [targets.example.container]
-runtime = "apptainer"                       # or "docker"
+runtime = "apptainer"                       # or "docker" / "podman"
 storage-root = "/scratch/USER/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]                           # subset of nvidia, amd, intel
@@ -83,8 +83,8 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | `provision-env` | list of strings | Each entry is one shell line, run before the container runtime is used: once on the login node before the build, and again inside the container-start path on the job node. |
 
 Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
-`srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer` or
-`docker`). Compute nodes need the same runtime and `python3`.
+`srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer`,
+`docker` or `podman`). Compute nodes need the same runtime and `python3`.
 
 ### 1.3 What the helper does
 
@@ -216,6 +216,77 @@ the helper detects the absence of Slurm tools, skips the submission path,
 builds or reuses the container on the route (login) node, starts it there, and
 prints `ENDPOINT 127.0.0.1:<relay-port>` through the relay.
 See [`../examples/non-slurm-docker-host.toml`](../examples/non-slurm-docker-host.toml).
+
+#### Podman
+
+Use the same bundle with `runtime = "podman"`. Run the route account as a
+normal user with rootless Podman configured (subordinate UID/GID ranges and
+cgroup v2 resource delegation). Use a dedicated `storage-root`, not your
+desktop home. The shared image build installs sshd; Podman publishes its
+port only on loopback. `keep-id` preserves workspace ownership, while the
+entrypoint runs as container root to configure sshd and the non-root login.
+
+This recipe is for **non-Slurm hosts**. Do not assume a login node's local
+Podman images exist on compute nodes, or share a privately relabelled home
+between concurrent containers. Use the Apptainer workflow for multi-job Slurm.
+
+```toml
+[targets.myTargetHost.container]
+runtime = "podman"
+storage-root = "$HOME/computemcp"
+image = "docker.io/library/ubuntu:24.04"
+# gpus = ["nvidia"]
+# oom-score-adj = 500
+# shm-size = "4g"
+```
+
+Podman applies `oom-score-adj` only at **creation**. Neither a restart nor
+`target-refresh` changes it on an existing container. Positive values make
+the workload more likely to be killed under memory pressure. Rootless Podman
+cannot lower the adjustment below that of the launching process. `shm-size`
+is likewise creation-only (`podman update` has no `--shm-size`); to resize
+`/dev/shm` of an existing container, remove and re-provision it. Note that
+recreating a container regenerates its sshd host keys unless they are baked
+into the image, which invalidates a pinned `host_key_sha256`.
+
+To change CPU, memory or swap limits on an existing Podman container, edit the
+target's allocation or container settings, then run:
+
+```bash
+computeMCP-gatewayctl reload
+computeMCP-gatewayctl target-refresh myTargetHost
+```
+
+`reload` alone does not resize a running container. Refresh closes active
+sessions, stops the container and applies the new limits with `podman update`
+before restarting it. The writable layer and SSH host key
+survive. If the update fails, the container stays stopped. Outside Slurm,
+`container.cpus` and `container.memory` take precedence over the allocation,
+including `--set` overrides.
+
+`container.memory-swap` passes the native **RAM + swap total** limit to Docker
+or Podman. Set it equal to the **effective RAM limit** to disable swap; for
+example, `container.memory = "16G"` with `container.memory-swap = "16g"` on
+a non-Slurm target. A finite total requires a finite RAM limit. `"-1"` allows unlimited
+swap; `"0"` means unset, **not no swap**. Omitting the option leaves native
+runtime behavior unchanged. The runtime validates sizes and their relationship
+to RAM, and enforcement requires host swap-limit support. See
+[Docker's swap-limit semantics](https://docs.docker.com/engine/containers/resource_constraints/#--memory-swap-details).
+Docker also applies an explicit swap limit on refresh, even if RAM did not
+change. A refused swap update aborts the restart on either runtime.
+
+Use fully qualified image names to avoid registry-selection prompts. For CUDA
+compilation, select an Ubuntu-based CUDA **devel** image. NVIDIA GPUs use
+[CDI](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html)
+(`nvidia.com/gpu=all`); install the host driver/toolkit and verify
+`nvidia-ctk cdi list` first. This GPU path disables container SELinux labeling
+and disables the legacy NVIDIA hook via `NVIDIA_VISIBLE_DEVICES=void`.
+CPU-only containers retain labeling and privately relabel their workspace.
+Rootless GPU device permissions must allow the container login user access;
+host supplementary-group membership alone is not enough after sshd switches users.
+
+Provisioning still runs through the configured SSH route, even when that
+route points back to the gateway host. Local provisioning is separate work.
 
 ---
 
@@ -352,12 +423,15 @@ or manual). Keys:
 
 | Key | Type | Notes |
 | --- | --- | --- |
-| `runtime` | `"apptainer"` or `"docker"` | Required when the block is present. |
+| `runtime` | `"apptainer"`, `"docker"` or `"podman"` | Required when the block is present. |
 | `storage-root` | string | Base for state, sandbox, and home directories. The default for `bundle.deploy-dir` derives from this. |
-| `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker. |
+| `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker/Podman. |
 | `gpus` | string array | Subset of `nvidia`, `amd`, `intel`. Missing device nodes are reported and skipped. |
 | `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. |
-| `shm-size` | string | Docker only, e.g. `"4g"`, applied at creation as `--shm-size`. |
+| `oom-score-adj` | integer | Podman only, -1000 to 1000, applied at creation. |
+| `cpus`, `memory` | integer, string | Docker/Podman only, ignored for Slurm. Zero means no limit. |
+| `shm-size` | string | Docker/Podman only, e.g. `"4g"`, applied at creation as `--shm-size`. |
+| `memory-swap` | string | Docker/Podman total RAM + swap limit, e.g. `"16g"`. Equal to the effective RAM limit disables swap. Applied at creation and refresh. |
 | `sandbox` | boolean | Informational flag; the helper reads the actual sandbox path. |
 | `build-location` | `"login"` or `"compute"` | Where the sandbox is built (see [section 1.7](#17-build-location)). |
 
@@ -428,12 +502,14 @@ array.
 
 | Variable | Value |
 | --- | --- |
-| `COMPUTEMCP_CONTAINER_RUNTIME` | `apptainer` or `docker`, from `container.runtime`. |
+| `COMPUTEMCP_CONTAINER_RUNTIME` | `apptainer`, `docker` or `podman`, from `container.runtime`. |
 | `COMPUTEMCP_STORAGE_ROOT` | `container.storage-root`. |
 | `COMPUTEMCP_IMAGE` | `container.image`. |
 | `COMPUTEMCP_GPU_VENDORS` | Comma-joined `container.gpus`. |
 | `COMPUTEMCP_HOST_HOME` | `container.host-home`. |
-| `COMPUTEMCP_SHM_SIZE` | Docker `container.shm-size`, only when configured. |
+| `COMPUTEMCP_OOM_SCORE_ADJ` | Podman `container.oom-score-adj`, only when configured. |
+| `COMPUTEMCP_SHM_SIZE` | Docker/Podman `container.shm-size`, only when configured. |
+| `COMPUTEMCP_MEMORY_SWAP` | Docker/Podman `container.memory-swap`, only when configured. |
 | `COMPUTEMCP_SANDBOX` | `"true"` only if a container block exists and `sandbox = true`; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build-location` or literal `login`. |
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |

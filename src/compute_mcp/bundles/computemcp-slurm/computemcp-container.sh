@@ -6,7 +6,7 @@
 #
 # Actions: build | configure | update | start | stop | close | shell | fingerprint | endpoint
 #
-# The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker).
+# The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker|podman).
 # Every path, name and resource comes from the COMPUTEMCP_* environment that
 # the gateway injects; nothing is tied to a specific site.  This file is the
 # only place that knows how to build/configure/start a container.  The Slurm
@@ -143,8 +143,8 @@ case "$ROOT_MODE" in
 esac
 CLEAN_IMAGE="${COMPUTEMCP_CLEAN_IMAGE:-}"
 if [ "$ROOT_MODE" = clean ]; then
-    if [ "$RUNTIME" = docker ]; then
-        echo 'clean root mode requires Apptainer (an immutable SIF), not Docker.' >&2
+    if [[ "$RUNTIME" == docker || "$RUNTIME" == podman ]]; then
+        echo 'clean root mode requires Apptainer (an immutable SIF).' >&2
         exit 2
     fi
     [ -n "$CLEAN_IMAGE" ] || {
@@ -153,7 +153,7 @@ if [ "$ROOT_MODE" = clean ]; then
     }
 fi
 
-# Docker-only defaults.  The gateway never needs to know these.
+# Docker/Podman defaults. The gateway never needs to know these.
 SSH_USER="${COMPUTEMCP_SSH_USER:-ubuntu}"
 if ! { [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] && [ "$SSH_USER" != root ]; }; then
     echo "Invalid COMPUTEMCP_SSH_USER: $SSH_USER" >&2
@@ -166,7 +166,7 @@ DOCKER_RESTART="unless-stopped"
 # corresponding COMPUTEMCP_* variable.  They never override gateway values.
 LEGACY_CPUS="${COMPUTEMCP_CPUS:-1}"
 LEGACY_MEMORY="${COMPUTEMCP_MEMORY:-20G}"
-# Configured limits of a Docker container: empty is not configured, 0 no limit.
+# Docker/Podman limits: empty is not configured, 0 no limit.
 CONTAINER_CPUS="${COMPUTEMCP_CONTAINER_CPUS:-}"
 CONTAINER_MEMORY_MIB="${COMPUTEMCP_CONTAINER_MEMORY_MIB:-}"
 [[ "$CONTAINER_CPUS" =~ ^[0-9]*$ ]] || { echo "Invalid CPU limit: $CONTAINER_CPUS" >&2; exit 2; }
@@ -177,8 +177,8 @@ if ! { [[ "$SYSTEM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$SYSTEM" != . ] && 
     exit 2
 fi
 case "$RUNTIME" in
-    apptainer|docker) ;;
-    "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;
+    apptainer|docker|podman) ;;
+    "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer, docker or podman.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
 # Apptainer prerequisite probe.  A legacy Singularity (major < 1) or an install
@@ -315,8 +315,8 @@ if [ "$RUNTIME" = apptainer ]; then
     esac
 fi
 # ``0`` means "pick a free ephemeral port on this node"; a fixed value must be
-# an unprivileged TCP port.  Docker always needs a concrete container port.
-if [ "$RUNTIME" = docker ] && [ "$CONTAINER_PORT" = 0 ]; then
+# an unprivileged TCP port. Docker and Podman need a concrete container port.
+if [ "$RUNTIME" != apptainer ] && [ "$CONTAINER_PORT" = 0 ]; then
     CONTAINER_PORT=2222
 fi
 if ! { [[ "$CONTAINER_PORT" =~ ^[0-9]+$ ]] &&
@@ -1064,14 +1064,14 @@ apptainer_fingerprint() {
 }
 
 # ---------------------------------------------------------------------------
-# Docker runtime
+# Shared Docker/Podman runtime
 # ---------------------------------------------------------------------------
-DOCKER_CMD=(docker)
+DOCKER_CMD=("$RUNTIME")
 
 docker_entrypoint_content() {
     cat <<'ENTRYPOINT'
 #!/usr/bin/env bash
-# Runs as real root INSIDE Docker, never on the host.
+# Runs as root inside the container, never on the host.
 set -euo pipefail
 : "${AGENT_UID:?}" "${AGENT_GID:?}" "${SSH_USER:?}" "${CONTAINER_PORT:?}"
 [[ "$AGENT_UID" =~ ^[0-9]+$ && "$AGENT_GID" =~ ^[0-9]+$ ]] && (( AGENT_UID > 0 ))
@@ -1162,7 +1162,7 @@ PermitTunnel no
 MaxSessions 100
 Subsystem sftp internal-sftp
 SSHD
-# Register libraries injected by NVIDIA's Docker runtime for SSH sessions.
+# Register injected NVIDIA libraries for SSH sessions.
 ldconfig
 /usr/sbin/sshd -t -f /etc/ssh/sshd_config_computemcp
 exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config_computemcp
@@ -1182,7 +1182,7 @@ docker_check_owner() {
 }
 
 docker_build_image() {
-    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a Docker image.' >&2; exit 1; }
+    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a container image.' >&2; exit 1; }
     local BASE_IMAGE="${IMAGE#docker://}" CONTEXT
     CONTEXT="$(mktemp -d "$STATE/build.XXXXXX")"
     docker_entrypoint_content > "$CONTEXT/computemcp-entrypoint"
@@ -1227,43 +1227,69 @@ docker_install_entrypoint() {
     fi
 }
 
-docker_create_container() {
-    "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
-        echo 'Missing derived Docker image; run build first.' >&2
-        exit 1
-    }
-    install_authorized_key
-    local ARGS AGENT_UID AGENT_GID CPUS
-    CPUS="${COMPUTEMCP_CPUS_PER_NODE:-$LEGACY_CPUS}"
-    if ! { [[ "$CPUS" =~ ^[0-9]+$ ]] && (( CPUS > 0 )); }; then
+docker_resource_args() {
+    local -n FLAGS="$1"
+    local CPUS="${CONTAINER_CPUS:-${COMPUTEMCP_CPUS_PER_NODE:-$LEGACY_CPUS}}"
+    local MEMORY="${CONTAINER_MEMORY_MIB:-${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}}"
+    if [ "$CONTAINER_CPUS" != 0 ] && ! { [[ "$CPUS" =~ ^[0-9]+$ ]] && (( CPUS > 0 )); }; then
         echo "Invalid CPU count: $CPUS" >&2
         exit 2
     fi
+    # Omit unlimited resources on create. When clearing existing limits,
+    # update needs concrete host capacities, just as on Docker.
+    if [ "$2" = update ]; then
+        [ "$CPUS" != 0 ] || CPUS="$(getconf _NPROCESSORS_ONLN)"
+        [ "$MEMORY" != 0 ] || MEMORY="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+    fi
+    if [ -z "$MEMORY" ]; then
+        FLAGS+=(--memory "$LEGACY_MEMORY")
+    elif [ "$MEMORY" != 0 ]; then
+        FLAGS+=(--memory "${MEMORY}m")
+    fi
+    [ "$CPUS" = 0 ] || FLAGS+=(--cpus "$CPUS")
+    if [ -n "${COMPUTEMCP_MEMORY_SWAP:-}" ]; then
+        FLAGS+=(--memory-swap "$COMPUTEMCP_MEMORY_SWAP")
+    fi
+}
+
+docker_create_container() {
+    "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
+        echo 'Missing derived container image; run build first.' >&2
+        exit 1
+    }
+    install_authorized_key
+    local ARGS AGENT_UID AGENT_GID HOME_MOUNT
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
     AGENT_GID="$(stat -c %g "$HOST_HOME")"
     printf 'Container home will use %s (uid:gid %s:%s)\n' "$HOST_HOME" "$AGENT_UID" "$AGENT_GID" >&2
+    HOME_MOUNT="type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
+    if [ "$RUNTIME" = podman ]; then HOME_MOUNT+=",relabel=private"; fi
     ARGS=(--name "$NAME" --restart "$DOCKER_RESTART"
         --label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM"
         --publish "127.0.0.1::$CONTAINER_PORT"
-        --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
+        --mount "$HOME_MOUNT"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
-    if [ -n "$CONTAINER_MEMORY_MIB" ]; then
-        [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
-    elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
-        ARGS+=(--memory "${COMPUTEMCP_MEMORY_PER_NODE_MIB}m")
-    elif [ -n "$LEGACY_MEMORY" ]; then
-        ARGS+=(--memory "$LEGACY_MEMORY")
-    fi
-    if [ -n "$CONTAINER_CPUS" ]; then
-        [ "$CONTAINER_CPUS" = 0 ] || ARGS+=(--cpus "$CONTAINER_CPUS")
-    else
-        ARGS+=(--cpus "$CPUS")
-    fi
+    docker_resource_args ARGS create
     if [ -n "${COMPUTEMCP_SHM_SIZE:-}" ]; then
         ARGS+=(--shm-size "$COMPUTEMCP_SHM_SIZE")
     fi
-    if has_vendor nvidia; then ARGS+=(--gpus all); fi
+    if [ "$RUNTIME" = podman ]; then
+        # Keep workspace ownership on the host, but let the entrypoint set up sshd.
+        ARGS+=(--userns keep-id --user root)
+        if [ -n "${COMPUTEMCP_OOM_SCORE_ADJ:-}" ]; then
+            ARGS+=(--oom-score-adj "$COMPUTEMCP_OOM_SCORE_ADJ")
+        fi
+    fi
+    if has_vendor nvidia; then
+        if [ "$RUNTIME" = podman ]; then
+            # CDI replaces the legacy NVIDIA hook; do not enable both via the image env.
+            ARGS+=(--device nvidia.com/gpu=all --security-opt label=disable
+                --env NVIDIA_VISIBLE_DEVICES=void)
+        else
+            ARGS+=(--gpus all)
+        fi
+    fi
     local DEVICE GID
     local -A DEVICE_GROUPS=()
     if has_vendor amd; then
@@ -1308,11 +1334,12 @@ docker_endpoint() {
 
 # Bring an existing container to the configured limits.  ``docker update`` ignores
 # 0, so "no limit" becomes the size of the host, and it refuses a memory limit
-# above the old swap limit, so both are set (twice the memory, as at creation).
+# above the old swap limit, so both are set (default: twice the memory).
 docker_update_limits() {
     local CPUS="$CONTAINER_CPUS" MEMORY="$CONTAINER_MEMORY_MIB"
-    local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
-    [ -n "$CPUS$MEMORY" ] || return 0
+    local SWAP="${COMPUTEMCP_MEMORY_SWAP:-}" ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
+    [ "$SWAP" != 0 ] || SWAP=""
+    [ -n "$CPUS$MEMORY$SWAP" ] || return 0
     HAVE="$("${DOCKER_CMD[@]}" container inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$NAME")"
     read -r HAVE_CPUS HAVE_MEMORY <<< "$HAVE"
     # A container created without a limit already has none.
@@ -1322,8 +1349,17 @@ docker_update_limits() {
     fi
     if [ -n "$MEMORY" ] && ! { [ "$MEMORY" = 0 ] && [ "$HAVE_MEMORY" = 0 ]; }; then
         [ "$MEMORY" != 0 ] || MEMORY="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
-        [ "$HAVE_MEMORY" = "$((MEMORY * 1048576))" ] ||
-            ARGS+=(--memory "${MEMORY}m" --memory-swap "$((MEMORY * 2))m")
+        if [ "$HAVE_MEMORY" != "$((MEMORY * 1048576))" ]; then
+            ARGS+=(--memory "${MEMORY}m")
+            [ -n "$SWAP" ] || ARGS+=(--memory-swap "$((MEMORY * 2))m")
+        fi
+    fi
+    # An explicit swap policy also applies when RAM is unchanged. Never
+    # silently start with swap enabled if the requested update was refused.
+    if [ -n "$SWAP" ]; then
+        ARGS+=(--memory-swap "$SWAP")
+        "${DOCKER_CMD[@]}" update "${ARGS[@]}" "$NAME" >&2
+        return
     fi
     [ "${#ARGS[@]}" -gt 0 ] || return 0
     # A refused limit must not keep the container from starting.
@@ -1332,18 +1368,22 @@ docker_update_limits() {
 }
 
 docker_ensure_started() {
-    local EXISTED=false
+    local EXISTED=false STATUS LIMITS=()
     if docker_exists; then
         docker_check_owner
-        docker_update_limits
+        if [ "$RUNTIME" = docker ]; then docker_update_limits; fi
         EXISTED=true
     else
         docker_create_container
     fi
-    if [ "$("${DOCKER_CMD[@]}" container inspect --format '{{.State.Running}}' "$NAME")" != true ]; then
-        # An older container gets the current entrypoint, which writes the sshd
-        # configuration at every start.
+    STATUS="$("${DOCKER_CMD[@]}" container inspect --format '{{.State.Status}}' "$NAME")"
+    if [[ "$STATUS" != running && "$STATUS" != paused ]]; then
+        # Refresh the sshd entrypoint of older containers before restarting.
         [ "$EXISTED" = false ] || docker_install_entrypoint
+        if [[ "$RUNTIME" == podman && "$ACTION" == start && ( "$STATUS" == exited || "$STATUS" == stopped ) ]]; then
+            docker_resource_args LIMITS update
+            "${DOCKER_CMD[@]}" update "${LIMITS[@]}" "$NAME" >&2
+        fi
         "${DOCKER_CMD[@]}" start "$NAME" >&2
     fi
     local HOSTENDPOINT HOSTPORT
@@ -1406,7 +1446,7 @@ case "$RUNTIME" in
                 ;;
         esac
         ;;
-    docker)
+    docker|podman)
         for CMD in "${DOCKER_CMD[0]}" python3; do command -v "$CMD" >/dev/null; done
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in
