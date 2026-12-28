@@ -14,14 +14,17 @@ import asyncio
 import base64
 import contextlib
 import json
+import secrets
 import subprocess
 import time
 import tomllib
 import uuid
 from pathlib import Path
 
+import aiohttp
 import pytest
 
+from compute_mcp.config import append_client, append_token_hash
 from live_helpers import (
     LiveHttp,
     LiveStack,
@@ -38,6 +41,7 @@ from live_helpers import (
     file_read_base64,
     file_upload,
     file_write,
+    gatewayctl_ok,
     job_logs,
     job_status,
     make_tar,
@@ -676,6 +680,121 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
                 await http.request(
                     "POST", "/v1/targets/direct/stop", token=token, json_body={}
                 )
+
+
+async def _begin_long_command(
+    ctx: LiveStack, http: LiveHttp, token: str
+) -> asyncio.Task:
+    """Start a command on the direct target; return once it runs there."""
+    name = f"running-{uuid.uuid4().hex}"
+    command = asyncio.create_task(
+        http.request(
+            "POST",
+            "/v1/exec",
+            token=token,
+            json_body={
+                "target": "direct",
+                "command": f"touch /home/ubuntu/{name}; sleep 120",
+                "timeout": 120,
+            },
+            timeout=140.0,
+        )
+    )
+    async with asyncio.timeout(30):
+        while not (ctx.direct_homes / "shared" / name).exists():
+            assert not command.done(), command.result()
+            await asyncio.sleep(0.2)
+    return command
+
+
+async def _assert_cut_off(command: asyncio.Task) -> None:
+    """The gateway ended the command long before it could finish."""
+    async with asyncio.timeout(30):
+        (result,) = await asyncio.gather(command, return_exceptions=True)
+    assert isinstance(result, aiohttp.ClientError) or result.status != 200, result
+
+
+async def test_suspended_target_ends_and_refuses_work_until_resumed(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    token = ctx.token("live")
+    await connect_target(ctx, http, "live", "direct")
+    try:
+        command = await _begin_long_command(ctx, http, token)
+        await gatewayctl_ok(ctx, "operator", ["target-disable", "direct"])
+        await _assert_cut_off(command)
+
+        config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
+        assert config["targets"]["direct"]["enabled"] is False
+        for path, body in (
+            ("/v1/targets/direct/connect", {}),
+            ("/v1/exec", {"target": "direct", "command": "true"}),
+        ):
+            refused = await http.request("POST", path, token=token, json_body=body)
+            assert refused.status == 409, refused.text
+            assert refused.json()["code"] == "target_suspended"
+
+        await gatewayctl_ok(ctx, "operator", ["target-enable", "direct"])
+        await connect_target(ctx, http, "live", "direct")
+        resumed = await exec_in_target(http, token, "direct", "echo resumed")
+        assert resumed["stdout"].strip() == "resumed"
+    finally:
+        with contextlib.suppress(Exception):
+            await gatewayctl_ok(ctx, "operator", ["target-enable", "direct"])
+        with contextlib.suppress(Exception):
+            await http.request(
+                "POST", "/v1/targets/direct/stop", token=token, json_body={}
+            )
+
+
+async def test_revoked_client_loses_access_at_once(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    name, token = "leaving", "tok_" + secrets.token_urlsafe(32)
+    ctx.tokens[name] = token  # The audit log test knows the principals by this table.
+    config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
+    tokens_file = Path(config["auth"]["token_file"])
+    originals = {path: path.read_text("utf-8") for path in (ctx.config_file, tokens_file)}
+    try:
+        # What the approval of an enrollment writes.
+        append_token_hash(tokens_file, name, token)
+        append_client(
+            ctx.config_file, name,
+            access={"direct": {"max-jobs": 1}}, token_file=tokens_file,
+        )
+        await gatewayctl_ok(ctx, "operator", ["reload"])
+        await connect_target(ctx, http, name, "direct")
+        command = await _begin_long_command(ctx, http, token)
+
+        listed = require_ok(
+            await http.request("GET", "/v1/clients", token=ctx.token("operator")),
+            "client list",
+        )
+        (row,) = (item for item in listed["clients"] if item["name"] == name)
+        revoked = await gatewayctl_ok(
+            ctx, "operator",
+            ["client-revoke", "--fingerprint", row["token_fingerprint"], name],
+        )
+        assert revoked["revoked"] is True
+        await _assert_cut_off(command)
+
+        denied = await http.request("GET", "/v1/targets", token=token)
+        assert denied.status == 401, denied.text
+        for path in originals:
+            assert name not in path.read_text("utf-8")
+        require_ok(
+            await http.request("GET", "/v1/targets", token=ctx.token("live")),
+            "targets of a client that stays",
+        )
+    finally:
+        for path, text in originals.items():
+            path.write_text(text, "utf-8")
+        with contextlib.suppress(Exception):
+            await gatewayctl_ok(ctx, "operator", ["reload"])
+        with contextlib.suppress(Exception):
+            await http.request(
+                "POST", "/v1/targets/direct/stop", token=ctx.token("live"), json_body={}
+            )
 
 
 async def test_headless_shared_workspace_write_read_workflow(

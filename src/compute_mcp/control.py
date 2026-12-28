@@ -13,10 +13,13 @@ Examples::
     computeMCP-gatewayctl clients
     computeMCP-gatewayctl client alpaka
     computeMCP-gatewayctl target-refresh hal
+    computeMCP-gatewayctl target-disable hal
+    computeMCP-gatewayctl target-enable hal
     computeMCP-gatewayctl client-refresh alpaka
     computeMCP-gatewayctl client-connect alpaka
     computeMCP-gatewayctl client-stop alpaka
     computeMCP-gatewayctl client-kill alpaka
+    computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab alpaka
     computeMCP-gatewayctl reload
 """
 
@@ -1279,6 +1282,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("target")
 
+    for name, help_ in (
+        ("target-disable", "suspend a target: close its connections and refuse "
+         "every operation on it until target-enable (admin)"),
+        ("target-enable", "resume a suspended target without connecting it (admin)"),
+    ):
+        p = sub.add_parser(name, help=help_)
+        p.add_argument("target")
+
     p = sub.add_parser(
         "target-open",
         help="open or reuse a physical target's login route (never submits; "
@@ -1620,6 +1631,17 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_)
         p.add_argument("name")
         p.add_argument("target", nargs="?", help="limit to one target")
+
+    p = sub.add_parser(
+        "client-revoke",
+        help="undo the approval of a client: remove its grant and token, and "
+        "close its sessions (admin)",
+    )
+    p.add_argument("name")
+    p.add_argument(
+        "--fingerprint", required=True, metavar="sha256:HEX",
+        help="token fingerprint shown by 'client NAME'; another token is refused",
+    )
 
     return parser
 
@@ -2266,6 +2288,24 @@ async def _run(args: argparse.Namespace) -> int:
                 "POST", f"/v1/targets/{_quote_path(target)}/stop"
             )
             _emit(args, body, lambda b: f"{b['name']} -> {b['state']}")
+        elif cmd in ("target-disable", "target-enable"):
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            # The switch waits for a connect that already runs.
+            body = await control.request(
+                "POST",
+                f"/v1/targets/{_quote_path(target)}/{cmd.removeprefix('target-')}",
+                timeout=_resolve_timeout(args, config, [target]),
+            )
+            _emit(
+                args,
+                body,
+                lambda b: f"{b['name']} -> "
+                + ("enabled" if b["enabled"] else "suspended"),
+            )
         elif cmd == "target-open":
             target = _checked_selector(args.target)
             _reject_alias_surface(
@@ -2689,6 +2729,17 @@ async def _run(args: argparse.Namespace) -> int:
                 control, "GET", f"/v1/data/grants?{query}"
             )
             _emit(args, body, _render_data_grants)
+        elif cmd == "client-revoke":
+            body = await control.request(
+                "POST",
+                f"/v1/clients/{_quote_path(args.name)}/revoke",
+                {"token_fingerprint": args.fingerprint},
+            )
+            _emit(
+                args,
+                body,
+                lambda b: f"revoked {b['client']}; closed {b['closed']} session(s)",
+            )
         elif cmd.startswith("client-"):
             await _client_action(args, control, config, cmd[len("client-"):])
         else:
@@ -3356,8 +3407,9 @@ def _emit_status(args, body: dict) -> None:
         )
         if len(agent) > 28:
             agent = agent[:27] + "\u2026"
+        state = t["state"] if t.get("enabled", True) else "suspended"
         print(
-            f"{t['name']:<17} {t['state']:<13} {t.get('active_route') or '-':<13} "
+            f"{t['name']:<17} {state:<13} {t.get('active_route') or '-':<13} "
             f"{t.get('local_port') or '-':<7} {t.get('sharing', 'unknown'):<10} "
             f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0)}"
         )
@@ -3381,6 +3433,7 @@ def _emit_status(args, body: dict) -> None:
 _STATUS_DETAIL_ORDER = (
     "name",
     "state",
+    "enabled",
     "active_route",
     "local_port",
     "provisioned_endpoint",

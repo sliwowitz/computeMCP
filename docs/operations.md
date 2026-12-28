@@ -1590,6 +1590,7 @@ plaintext token in the tokens file).
 | `target-connect <target>` | Connect a target (allocation defaults; `--set` overrides apply only to legacy/non-managed targets); accepts `--2fa`. Managed config v2 Slurm targets accept only `factor` on `/connect` and reject `--set` with exit 2, including with `--dry-run`; use `/preview` or `/sbatch` for typed overrides. On a multi-job Slurm target this is route-only like `target-open`: it opens or recovers the route and reconciles jobs, never creates or starts the shared job, and never returns the shared-job `pending` state; use `target-shared` to create the shared job |
 | `target-refresh <target>` | Re-apply retained settings (and `--set` overrides on legacy/non-managed targets) over an existing live connection, recreating the allocation. Managed config v2 Slurm targets reject `--set` with exit 2, including with `--dry-run`; `/refresh` accepts no body fields, and typed overrides go to `/preview` or `/sbatch`. On a multi-job Slurm target this normally reuses the live route, reattaches ready jobs, and never cancels jobs; a reload route/config change or stale tunnel may redial a target that needs no interactive factor. Otherwise, without a live connection or when an interactive factor is required, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
+| `target-disable <target>` / `target-enable <target>` | Suspend or resume a target and save the state in its TOML file (admin); see [Suspend a target](#suspend-a-target) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment), repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; requires audience-wide compatible grants and exact reuse); `--dry-run` sends `kind = "shared"` on managed v2 targets; no `--preset` flag; no `--2fa` |
 | `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue`, v2 `--environment`, `--set` typed overrides, `--walltime` and repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; included in idempotency); `--set gpus-per-node=0` is valid for CPU-only presets (gateway decides lock/range); `--root-mode`/`--clean-home`; `--dry-run` stays offline; a granted preset alias uses the target selector; no `--2fa` |
@@ -1608,6 +1609,7 @@ plaintext token in the tokens file).
 | `enrollments` | List only live PENDING/APPROVED enrollment requests with a STATUS column (admin); terminal DENIED/CONSUMED/EXPIRED history is not listed and is retained only for requester polling of `GET /v1/enroll/{request}` |
 | `approve <request-id>` | Approve an enrollment with an explicit access tree (admin): shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults `max-jobs=1`, no queues or environments), `--access-target TARGET=OPTIONS`, other `--access-*` tree flags, or `--access-json`/`--access` for complex trees, plus optional `--resource-limit` (whole-MiB memory strings accepted; unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts rejected); approval requires a human operator and never sets `admin` |
 | `deny <request-id>` | Deny an enrollment (admin) |
+| `client-revoke --fingerprint <token fp> <name>` | Undo the approval of a client: remove its grant and token hash, close its sessions (admin); see [Revoke a client](#revoke-a-client) |
 | `data-requests` | List data access requests (admin sees all; default `pending`); filters `--status all`, `--target`, `--for-client`/`--client-regex`, `--path`/`--path-regex`, `--approved-by`, `--cursor`, `--limit` (1..200). Pending output prints suggested `data-approve ID` commands |
 | `data-request <request-id>` | Inspect one data request: requested versus effective path/mode, destination, decision and linked grant status (caller or admin) |
 | `data-approve <request-id>` | Approve a request (admin); mode inheritance by default or mutually exclusive `--read-only`/`--read-write`, optional `--path`, `--mount-at`, `--label`, `--reason`; explicit `ro`->`rw` elevation is displayed and audited |
@@ -1644,6 +1646,60 @@ Local CLI validation and enrollment/approval errors print structured JSON
 (`{code,message[,correlation_id]}`) to stderr and exit 2 before contacting the
 gateway; gateway/HTTP errors exit 1. CLI path identifiers are sent as safely
 quoted single segments.
+
+### Suspend a target
+
+```bash
+computeMCP-gatewayctl target-disable builder
+computeMCP-gatewayctl target-enable builder
+```
+
+`target-disable` writes `enabled = false` into the file that declares the
+target, closes its connections and sessions, and ends running commands and
+transfers. Until `target-enable`, the gateway does not dial the target, and
+every operation on it fails with `target_suspended` (409). `status` still lists
+the target for clients that hold a grant, with the state `suspended` in the
+table and `"enabled": false` in the JSON output.
+
+- Client grants stay in the configuration and work again after `target-enable`,
+  which does not connect the target.
+- Slurm jobs keep running and stay listed, but the gateway cannot observe or
+  cancel them meanwhile. `close_command` does not run either: use `job-stop` or
+  `target-stop` first to release an allocation.
+- A dotted environment such as `builder.gpu` has its own switch. Suspend each
+  environment to stop all use of a machine.
+- The command waits for a connect or refresh of the same target that is already
+  running.
+- The command refuses to write when the configuration files contain changes that
+  are not loaded yet, or when several files declare the settings of the target.
+  In the second case, add `enabled = true` to one of them and reload.
+
+### Revoke a client
+
+```bash
+computeMCP-gatewayctl client worker        # shows the token fingerprint
+computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab worker
+```
+
+`client-revoke` removes `[clients.worker]` from the entry configuration file and
+its hash from the token file, then reloads. The token stops working, the
+sessions of the client close, and its running commands and transfers end. The
+connection of an interrupted request is dropped; the remote process may need a
+moment to notice. A later reload that removes a client from the configuration
+has the same effect.
+
+The command changes nothing and reports an error when:
+
+- the client has another token than the reviewed one (`conflict`, 409);
+- the client is an administrator (`operation_denied`, 403);
+- the client has an inline `token` or `token_hash`, or settings in an included
+  file (`unsupported`, 409): remove its block by hand and reload;
+- the configuration files contain changes that are not loaded yet.
+
+`"can_revoke": true` in `--json clients` marks the clients the command accepts.
+Slurm jobs of the client keep running and stay visible to an administrator; use
+`job-stop` to cancel them. Jobs belong to the client name, so a client enrolled
+later under the same name can use them.
 
 ### Second factor (`--2fa`)
 
@@ -2194,6 +2250,7 @@ GET    /v1/targets/{target}/slurm-capabilities
 POST   /v1/targets/{target}/slurm
 POST   /v1/targets/{target}/open | /shared | /sbatch
 POST   /v1/targets/{target}/connect | /refresh | /stop | /preview
+POST   /v1/targets/{target}/disable | /enable # admin: suspend or resume, 409 target_suspended
 POST   /v1/targets/{source}/drafts
 GET    /v1/targets/{target}/drafts/{draft_id}
 POST   /v1/targets/{target}/drafts/{draft_id}/revoke | /confirm | /export
@@ -2210,6 +2267,7 @@ POST   /v1/reload                          # admin: re-read config + tokens
 GET    /v1/clients ; GET /v1/clients/{name} # admin: token/ACL/sessions
 GET    /v1/clients/{name}/sessions          # admin
 DELETE /v1/clients/{name}/sessions          # admin: close its sessions
+POST   /v1/clients/{name}/revoke            # admin: body {"token_fingerprint": "sha256:<12 hex>"}
 GET    /v1/files/stat|list|read ; PUT /v1/files/write|upload|upload-tar
 POST   /v1/files/mkdir|remove|rename|chmod
 POST   /v1/enroll                          # unauthenticated: queue a request
@@ -2422,8 +2480,9 @@ listing hides sessions whose target or job is no longer visible.
 the complete target rows unchanged. With `detail=minimal`, each target row
 contains only `name`, `state`, `sharing`, `remaining_jobs` and `connected`
 (`state == "connected"`); `remaining_jobs` is `null` when usage is unavailable,
-never zero. Invalid `detail` values return `400` `invalid_request`. `GET
-/v1/targets/{target}` always returns full single-target detail.
+never zero. A suspended target has the state `suspended` in this form. Invalid
+`detail` values return `400` `invalid_request`. `GET /v1/targets/{target}` always
+returns full single-target detail.
 
 `GET /v1/targets` and `GET /v1/targets/{target}` return targets allowed by the
 caller's ACL, with `admin = true` seeing every configured target and its

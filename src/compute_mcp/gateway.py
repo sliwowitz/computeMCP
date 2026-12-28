@@ -59,6 +59,7 @@ from .bundle import (
 from .config import (
     ALLOCATION_MODES,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+    ClientConfig,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -69,10 +70,13 @@ from .config import (
     default_token_path,
     format_duration_minutes,
     load_config,
+    parse_config,
     pin_host_key,
     pin_queue_environment_host_key as _pin_queue_environment_host_key,
     strict_int,
     validate_target_name,
+    write_target_enabled,
+    _load_toml_files,
 )
 from .enrollment import (
     APPROVED,
@@ -149,6 +153,7 @@ from .schemas.data import (
     normalize_handles,
 )
 from .schemas.gateway import (
+    ClientRevokeRequest,
     DraftConfirmRequest,
     DraftRevokeRequest,
     ExecRequest,
@@ -241,6 +246,8 @@ _AUDITED_SUFFIXES = (
     "/open",
     "/connect",
     "/refresh",
+    "/enable",
+    "/disable",
 )
 _AUDIT_RESOURCE_KEYS = ("nodes", "gpus", "cpus", "memory_mib")
 _POLICY_BODY_KEYS = (
@@ -377,6 +384,7 @@ POLICY_STATUS_CODES = {
     "invalid_resources": 422,
     "route_closed": 409,
     "route_not_connected": 409,
+    "target_suspended": 409,
     "unresolved_artifact": 409,
     "digest_mismatch": 409,
     "stale_revision": 409,
@@ -442,6 +450,8 @@ def _operation_from_path(path: str) -> str | None:
         return "exec"
     if path == "/v1/reload":
         return "reload"
+    if path.startswith("/v1/clients/") and path.endswith("/revoke"):
+        return "client-revoke"
     if path.startswith("/v1/sessions"):
         return "sessions"
     if path.startswith("/v1/files"):
@@ -830,6 +840,66 @@ def _remove_token_entry(path: Path, client_id: str) -> bool:
         return True
 
 
+def _token_fingerprint(client: ClientConfig) -> str:
+    """Short hash prefix that identifies a token without revealing it."""
+    return "sha256:" + client.token_sha256.split(":", 1)[-1][:12]
+
+
+def _revocation_obstacle(
+    config: GatewayConfig, name: str, sources: Mapping[tuple[str, ...], Path]
+) -> PolicyError | None:
+    """Why client ``name`` cannot be revoked, or ``None`` if it can.
+
+    A revocation edits what an enrollment writes: the client block in the entry
+    file and the hash in the token file.
+    """
+    if config.clients[name].admin:
+        return PolicyError(
+            "operation_denied",
+            f"client {name!r} is an administrator; remove it from the "
+            "configuration by hand",
+        )
+    entry = Path(config.config_path or "").resolve()
+    if {"token", "token_hash"} & config.raw["clients"][name].keys() or any(
+        source.resolve() != entry
+        for leaf, source in sources.items()
+        if leaf[:2] == ("clients", name)
+    ):
+        return PolicyError(
+            "unsupported",
+            f"client {name!r} has an inline token or settings in an included "
+            "file; remove it from the configuration by hand",
+        )
+    return None
+
+
+def _require_revocable(config: GatewayConfig, name: str) -> Path:
+    """Check a revocation against the files; return the entry file to edit.
+
+    A configuration that the reload would refuse keeps the client active, so
+    the result is validated before anything is written.
+    """
+    if not config.config_path:
+        raise ConfigError("no config path recorded; cannot revoke a client")
+    entry = Path(config.config_path)
+    raw, _, sources = _load_toml_files(entry)
+    if raw != config.raw:
+        raise ConfigError(
+            "the configuration files changed since they were loaded; reload and retry"
+        )
+    obstacle = _revocation_obstacle(config, name, sources)
+    if obstacle is not None:
+        raise obstacle
+    del raw["clients"][name]
+    parse_config(
+        raw,
+        config_path=config.config_path,
+        token_file=config.token_file,
+        include_paths=config.include_paths,
+    )
+    return entry
+
+
 def _policy_status(code: str | None) -> int:
     if not code:
         return 401
@@ -1005,6 +1075,8 @@ def _minimal_target_row(status: Mapping[str, Any]) -> dict[str, Any]:
     """Project one full target status row to the minimal discovery shape."""
     raw_state = status.get("state")
     state = raw_state if isinstance(raw_state, str) else ""
+    if status.get("enabled") is False:
+        state = "suspended"
     raw_sharing = status.get("sharing")
     sharing = raw_sharing if isinstance(raw_sharing, str) else None
     remaining_jobs: int | None = None
@@ -1388,6 +1460,21 @@ class InteractiveAuthRequired(RuntimeError):
         self.detail = detail
 
 
+class TargetSuspended(PolicyError):
+    """An operation needs a target that an administrator suspended."""
+
+    def __init__(self, target: str) -> None:
+        super().__init__(
+            "target_suspended",
+            f"target {target!r} is suspended; an administrator can resume it with "
+            f"'computeMCP-gatewayctl target-enable {target}'",
+        )
+
+
+class _ConfigSuperseded(ConfigError):
+    """Another configuration was published while this one waited for a lock."""
+
+
 class _RouteChangedDuringDial(SSHError):
     """A container dial raced a refresh and could not be re-based on the route."""
 
@@ -1435,6 +1522,8 @@ class TargetRuntime:
     silent_since: float | None = None
     last_used: float = 0.0
     active_requests: int = 0
+    # Requests running a command or transfer; suspending the target ends them.
+    operations: set[asyncio.Task] = field(default_factory=set, repr=False)
     # Target configuration the live route/cached connection was established
     # with.  Reload compares this against the new target so credential,
     # account and endpoint edits are detected even for direct targets.
@@ -1825,6 +1914,8 @@ class Gateway:
         # operation if a reload revoked that client meanwhile (even if a later
         # reload re-added the same client id before the backend await resumed).
         self._client_grant_epochs: dict[str, int] = {}
+        # Requests running a command or transfer; removing the client ends them.
+        self._client_operations: list[tuple[str, asyncio.Task]] = []
         self.backend = SSHBackend()
         self.tunnels = TunnelManager(
             config.ssh,
@@ -2614,8 +2705,15 @@ class Gateway:
                 "invalid_request", "'environment' must be a valid environment name"
             ) from exc
 
-    def _require_known_target(self, name: str) -> TargetConfig:
+    def _active_target(self, name: str) -> TargetConfig | None:
+        """The configured target, or ``None``; a suspended one is refused."""
         target = self.config.targets.get(name)
+        if target is not None and not target.enabled:
+            raise TargetSuspended(name)
+        return target
+
+    def _require_known_target(self, name: str) -> TargetConfig:
+        target = self._active_target(name)
         if target is None:
             raise PolicyError("not_found", "the requested object is not available")
         return target
@@ -2774,8 +2872,8 @@ class Gateway:
             target = self._require_known_target(physical_name)
         else:
             physical_name = name
-            target = self._require_known_target(name)
             self._require_policy_target_access(client, name)
+            target = self._require_known_target(name)
         principal = self._principal_for_managed(client)
         if isinstance(overrides, Mapping):
             override_map = dict(overrides)
@@ -4473,6 +4571,8 @@ class Gateway:
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None:
             raise jobcore.SchedulerRejected("not_found")
+        if not target_cfg.enabled:
+            raise jobcore.SchedulerRejected("target_suspended")
         if self._record_has_preset_identity(record):
             stored_alias = self._record_stored_preset_alias(record)
             if not stored_alias:
@@ -5770,7 +5870,7 @@ class Gateway:
         raise jobcore.JobError(f"cancel {status or 'failed'}: {code}".strip())
 
     def _target(self, name: str) -> TargetConfig:
-        target = self.config.targets.get(name)
+        target = self._active_target(name)
         if target is None:
             raise ForbiddenTarget(name)
         return target
@@ -6953,7 +7053,7 @@ class Gateway:
             if live_client is None:
                 raise JobAccessError()
             if (
-                target not in self.config.targets
+                self._active_target(target) is None
                 or not self._client_may_access_target(live_client, target)
             ):
                 raise JobAccessError()
@@ -6981,7 +7081,7 @@ class Gateway:
         # Recheck current grants on every PTY operation; a reload may have
         # narrowed this client's target/queue access while a teardown awaited.
         if (
-            session.target not in self.config.targets
+            self._active_target(session.target) is None
             or not self._client_may_access_target(client, session.target)
         ):
             raise SessionNotFound(request.match_info["session"])
@@ -6998,7 +7098,7 @@ class Gateway:
         return session
 
     def _file_is_job_scoped(self, target_name: str | None) -> bool:
-        target = self.config.targets.get(target_name) if target_name else None
+        target = self._active_target(target_name) if target_name else None
         return target is not None and self._is_multijob(target)
 
     def _resolve_file_job_id(
@@ -7017,21 +7117,37 @@ class Gateway:
         return record.job_id
 
     async def _run_file_op(self, client: Client, job_id: str, op):
-        token = self._file_client.set(client)
-        try:
-            return await op(job_id)
-        except JobAccessError:
-            raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
-        finally:
-            self._file_client.reset(token)
+        async with self._file_client_context(client):
+            try:
+                return await op(job_id)
+            except JobAccessError:
+                raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
 
     @contextlib.asynccontextmanager
     async def _file_client_context(self, client: Client):
         token = self._file_client.set(client)
         try:
-            yield
+            with self._ended_by_revocation(client):
+                yield
         finally:
             self._file_client.reset(token)
+
+    @contextlib.contextmanager
+    def _ended_by_revocation(self, client: Client | None):
+        """Cancel the current request when a reload removes ``client``."""
+        if client is None:
+            yield
+            return
+        if client.client_id not in self.config.clients:
+            raise web.HTTPUnauthorized(text="the client was revoked")
+        task = asyncio.current_task()
+        assert task is not None
+        operation = (client.client_id, task)
+        self._client_operations.append(operation)
+        try:
+            yield
+        finally:
+            self._client_operations.remove(operation)
 
     def _file_job_id(self, client: Client, request: web.Request, body=None) -> str | None:
         """Resolve the per-request job id, or ``None`` for a legacy target.
@@ -7049,8 +7165,7 @@ class Gateway:
                 client, target_name, raw_job_id
             )
         if alias_record is not None:
-            physical = alias_record.target
-            target_cfg = self.config.targets.get(physical)
+            target_cfg = self._active_target(alias_record.target)
             if target_cfg is None or not self._is_multijob(target_cfg):
                 raise web.HTTPBadRequest(
                     text="'job_id' is only valid on a Slurm job target"
@@ -7218,7 +7333,9 @@ class Gateway:
 
     async def _safe_connect(self, name: str) -> None:
         target = self.config.targets.get(name)
-        with contextlib.suppress(TunnelError, SSHError, HostKeyError, jobcore.JobError):
+        with contextlib.suppress(
+            TunnelError, SSHError, HostKeyError, jobcore.JobError, TargetSuspended
+        ):
             if target is not None and self._is_multijob(target):
                 # auto_connect opens the route only: no submission, no container.
                 await self.open_target(name)
@@ -8952,9 +9069,14 @@ class Gateway:
         """Mark a target as in use while a command or transfer runs."""
         runtime = self.runtimes[name]
         runtime.active_requests += 1
+        task = asyncio.current_task()
+        assert task is not None
+        runtime.operations.add(task)
         try:
-            yield
+            with self._ended_by_revocation(self._operation_client.get()):
+                yield
         finally:
+            runtime.operations.discard(task)
             runtime.active_requests -= 1
             runtime.last_used = asyncio.get_running_loop().time()
 
@@ -9490,21 +9612,21 @@ class Gateway:
     async def _restore_host_key_rollback_config(
         self, name: str, previous_config: GatewayConfig
     ) -> None:
-        """Publish the pre-adoption configuration after a failed record bind."""
+        """Publish the restored files after a failed record bind.
+
+        ``previous_config`` itself may be older than a suspension or revocation
+        made meanwhile, so it is never published again.  If the files do not
+        load, the running configuration stays.
+        """
         if self.config is previous_config:
             return
         try:
-            await self.apply_config(previous_config)
+            await self.reload()
         except Exception:  # noqa: BLE001
             log.exception(
                 "target %s: failed to reload configuration after host-key rollback",
                 name,
             )
-            self.config = previous_config
-            snapshot = previous_config.policy_snapshot
-            if snapshot is not None:
-                self.policy_snapshot = snapshot
-            self.auth.replace_clients(previous_config.clients)
 
     async def adopt_pending_job_host_key(
         self,
@@ -10072,6 +10194,8 @@ class Gateway:
             else "direct"
         )
         async with self._lock(name):
+            # Without a tunnel the command opens a route of its own.
+            self._target(name)
             connection = runtime.tunnel.connection if runtime.tunnel else None
             await self.tunnels.run_connect_command(
                 target, route, connection=connection, **connect_kwargs
@@ -10098,6 +10222,7 @@ class Gateway:
                 store_snapshot is None or not store_snapshot.complete
             )
         if target is not None:
+            status["enabled"] = target.enabled
             status["environment_of"] = target.environment_of
             status["container_limits"] = (
                 {
@@ -10189,8 +10314,114 @@ class Gateway:
         path = self.config.config_path
         if not path:
             raise ConfigError("no config path recorded; cannot reload")
-        new_config = load_config(path, token_file=self.token_file_override)
-        return await self.apply_config(new_config)
+        while True:
+            new_config = load_config(path, token_file=self.token_file_override)
+            try:
+                return await self.apply_config(new_config)
+            except _ConfigSuperseded:
+                log.info("configuration changed during a reload; loading it again")
+
+    async def _reload_saved_change(self, change: str) -> None:
+        """Publish a change this gateway just wrote to its configuration files."""
+        try:
+            await self.reload()
+        except (ConfigError, OSError) as exc:
+            raise PolicyError(
+                "apply_failed",
+                f"{change} is saved, but the running gateway refused the reload "
+                f"and keeps its old configuration: {exc}",
+            ) from exc
+
+    def _require_live_admin(self, client: Client | None) -> None:
+        """Check the role again after a wait; ``None`` is the gateway operator."""
+        if client is None:
+            return
+        live = self._current_session_client(client.client_id)
+        if live is None:
+            raise ForbiddenTarget("*")
+        live.require_admin()
+
+    async def set_target_enabled(
+        self, name: str, enabled: bool, *, client: Client | None = None
+    ) -> dict:
+        """Suspend or resume a target and save the state in its TOML file.
+
+        Suspending closes the connections and sessions of the target.  It does
+        not cancel Slurm jobs or run ``close_command``, and resuming does not
+        dial.  Both locks are held before the file is written, so no operation
+        on the target runs between the write and the reload.
+        """
+        async with self._enrollment_lock, self._lock(name):
+            self._require_live_admin(client)
+            target = self.config.targets.get(name)
+            if target is None:
+                raise PolicyError("not_found", "the requested object is not available")
+            if target.enabled != enabled:
+                try:
+                    write_target_enabled(self.config, name, enabled)
+                except OSError as exc:
+                    raise PolicyError(
+                        "state_write_failed",
+                        f"cannot write the configuration: {exc.strerror}",
+                    ) from exc
+                await self._reload_saved_change(f"the state of target {name!r}")
+                log.info("target %s: %s", name, "resumed" if enabled else "suspended")
+            return self.public_status(name, client=client)
+
+    async def revoke_client(
+        self, name: str, fingerprint: str, *, client: Client | None = None
+    ) -> int:
+        """Undo the approval of a client; return the number of sessions closed.
+
+        The client block goes first: a token hash without it grants nothing, so
+        a failure in between leaves no usable credential.  The reload closes
+        the sessions of the client and ends its commands and transfers.
+        """
+        async with self._enrollment_lock:
+            self._require_live_admin(client)
+            revoked = self.config.clients.get(name)
+            if revoked is None:
+                raise PolicyError("not_found", "the requested object is not available")
+            if fingerprint != _token_fingerprint(revoked):
+                raise PolicyError(
+                    "conflict",
+                    f"client {name!r} has another token than the reviewed one; "
+                    "list the clients again",
+                )
+            entry = _require_revocable(self.config, name)
+            token_path = Path(self.config.token_file or entry.parent / "tokens.toml")
+            closed = self.sessions.count_for_client(name)
+            try:
+                _remove_appended_client(entry, name)
+            except ConfigError as exc:
+                raise PolicyError(
+                    "unsupported",
+                    f"cannot remove client {name!r} from the configuration: {exc}",
+                ) from exc
+            except OSError as exc:
+                raise PolicyError(
+                    "state_write_failed",
+                    f"cannot write the configuration: {exc.strerror}",
+                ) from exc
+            token_error: Exception | None = None
+            try:
+                _remove_token_entry(token_path, name)
+            except (ConfigError, OSError) as exc:
+                token_error = exc
+            await self._reload_saved_change(f"the revocation of client {name!r}")
+            for pending in self.enrollments.list_pending():
+                if pending.client_id == name and pending.status == APPROVED:
+                    # Nobody collected its token, which is void now.
+                    with contextlib.suppress(EnrollmentBusy):
+                        self.enrollments.deny(pending.request_id)
+            log.info("revoked client %r", name)
+            if token_error is not None:
+                raise PolicyError(
+                    "apply_failed",
+                    f"client {name!r} is revoked, but its unused token hash is "
+                    "still in the token file; remove it by hand",
+                ) from token_error
+            return closed
 
     async def apply_config(self, new_config: GatewayConfig) -> dict:
         """Atomically swap in a validated configuration.
@@ -10202,7 +10433,9 @@ class Gateway:
         connections, SFTP/PTY state and forwards are closed under the target
         locks; their next request redials with the published configuration.
         Allocation conflicts are re-checked before any state changes so a
-        rejected reload leaves the active configuration untouched.
+        rejected reload leaves the active configuration untouched.  So does a
+        configuration that waited for a target lock while another one was
+        published: it is older and could undo a suspension or revocation.
         """
         validate_config_allocations(new_config)
         if not new_config.clients:
@@ -10269,6 +10502,10 @@ class Gateway:
         async with contextlib.AsyncExitStack() as stack:
             for name in locks_needed:
                 await stack.enter_async_context(self._lock(name))
+            if self.config is not previous_config:
+                raise _ConfigSuperseded(
+                    "another configuration was applied first; reload and retry"
+                )
 
             removed_names = [
                 name for name in list(self.runtimes) if name not in prepared.targets
@@ -10315,6 +10552,9 @@ class Gateway:
             # before any await: a sequential teardown must not leave another
             # revoked client able to read/write its still-mapped PTY.
             revoked_detached = self.sessions.detach_clients(revoked_clients)
+            for client_id, operation in self._client_operations:
+                if client_id not in prepared.clients:
+                    operation.cancel()
             if self.rate_limiter is not None:
                 self.rate_limiter.set_snapshot(snapshot)
             elif self.job_store is not None:
@@ -10368,7 +10608,12 @@ class Gateway:
                 old_tunnel = runtime.tunnel
                 tunnel_to_close = old_tunnel
                 route_disconnected = False
-                if target.transport.kind == "direct":
+                if not target.enabled:
+                    # A command on a connection of its own would outlive the
+                    # teardown of the shared one.
+                    for operation in runtime.operations:
+                        operation.cancel()
+                if target.transport.kind == "direct" and target.enabled:
                     # Direct targets have no route login to re-provision: drop
                     # the old container cache/jobs/SFTP/PTY state and keep a
                     # connected runtime connected so the next request redials.
@@ -10378,7 +10623,7 @@ class Gateway:
                 elif route_changed:
                     self._clear_runtime_route(runtime)
                     runtime.state = "disconnected"
-                    runtime.route_invalidated_by_reload = True
+                    runtime.route_invalidated_by_reload = target.enabled
                     route_disconnected = True
                 else:
                     # Only container/deployment settings changed: the login
@@ -10401,6 +10646,8 @@ class Gateway:
                     # lazy targets, stopped targets and idle-stopped
                     # environments stay stopped until an explicit request.
                     arm_recovery = was_connected or was_recovering
+                # A suspended target stays down, and resuming it does not dial.
+                arm_recovery = arm_recovery and target.enabled
                 runtime.needs_refresh = arm_recovery
                 rearm_needs_refresh[name] = arm_recovery
                 cleanup.append(
@@ -10465,6 +10712,7 @@ class Gateway:
     def _target_connection_signature(target: TargetConfig) -> tuple:
         """Fields that determine the endpoint, account or credentials dialed."""
         return (
+            target.enabled,
             target.user,
             target.transport.kind,
             target.transport.remote_host,
@@ -10503,6 +10751,7 @@ class Gateway:
         otherwise healthy login route.
         """
         return (
+            target.enabled,
             target.user,
             target.transport.kind,
             target.transport.remote_host,
@@ -11726,7 +11975,7 @@ class Gateway:
         if not self._record_is_managed(record) or not self._managed_record_complete(record):
             result["code"] = "incomplete_binding"
             return result
-        target_cfg = self.config.targets.get(record.target)
+        target_cfg = self._active_target(record.target)
         if target_cfg is None:
             result["code"] = "target_mismatch"
             return result
@@ -12326,8 +12575,11 @@ class Gateway:
         self, client: Client, name: str
     ) -> dict[str, Any]:
         self._require_policy_target_access(client, name)
-        self._require_known_target(name)
-        target = self.config.targets[name]
+        # Not _require_known_target(): the status of a suspended target stays
+        # readable, and reading it never dials.
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError("not_found", "the requested object is not available")
         helper = await self._transport_capability_dict(target)
         snapshot = self._policy_snapshot()
         try:
@@ -12879,6 +13131,23 @@ class Gateway:
         target_cfg = self.config.targets.get(name)
         self._check_route_control(target_cfg, client, "stop")
         return web.json_response(await self.stop_target(name, client=client))
+
+    async def h_enable(self, request: web.Request) -> web.Response:
+        return await self._set_enabled_response(request, True)
+
+    async def h_disable(self, request: web.Request) -> web.Response:
+        return await self._set_enabled_response(request, False)
+
+    async def _set_enabled_response(
+        self, request: web.Request, enabled: bool
+    ) -> web.Response:
+        client = self._auth(request)
+        client.require_admin()
+        name = request.match_info["target"]
+        self._deny_alias_operation(name, client, "enable" if enabled else "disable")
+        return web.json_response(
+            await self.set_target_enabled(name, enabled, client=client)
+        )
 
     # -- route/job HTTP endpoints -----------------------------------------
     async def h_target_open(self, request: web.Request) -> web.Response:
@@ -13681,6 +13950,7 @@ class Gateway:
             record = self._authorized_job(client, job_id, admin_control=True)
         except web.HTTPNotFound:
             raise
+        self._active_target(record.target)
         self._require_managed_slurm_target(record.target, "job diagnosis")
         if environment is not None:
             record_environment = getattr(record, "environment", None)
@@ -14313,14 +14583,32 @@ class Gateway:
         """
         client = self._auth(request)
         client.require_admin()
-        clients = []
-        for cfg in self.config.clients.values():
-            item = self._client_public(cfg)
-            digest = cfg.token_sha256.split(":", 1)[-1]
-            item["token_fingerprint"] = "sha256:" + digest[:12]
-            item["sessions"] = self.sessions.list(client_id=cfg.client_id)
-            clients.append(item)
+        sources = self._config_sources()
+        clients = [
+            self._client_details(cfg, sources) for cfg in self.config.clients.values()
+        ]
         return web.json_response({"clients": clients})
+
+    def _config_sources(self) -> dict[tuple[str, ...], Path] | None:
+        """The file declaring each setting, or ``None`` if they are unreadable."""
+        if not self.config.config_path:
+            return None
+        try:
+            return _load_toml_files(Path(self.config.config_path))[2]
+        except (ConfigError, OSError):
+            return None
+
+    def _client_details(
+        self, cfg: ClientConfig, sources: Mapping[tuple[str, ...], Path] | None
+    ) -> dict:
+        item = self._client_public(cfg)
+        item["token_fingerprint"] = _token_fingerprint(cfg)
+        item["can_revoke"] = (
+            sources is not None
+            and _revocation_obstacle(self.config, cfg.client_id, sources) is None
+        )
+        item["sessions"] = self.sessions.list(client_id=cfg.client_id)
+        return item
 
     async def h_get_client(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -14329,11 +14617,7 @@ class Gateway:
         cfg = self.config.clients.get(name)
         if cfg is None:
             raise web.HTTPNotFound(text="unknown client")
-        item = self._client_public(cfg)
-        digest = cfg.token_sha256.split(":", 1)[-1]
-        item["token_fingerprint"] = "sha256:" + digest[:12]
-        item["sessions"] = self.sessions.list(client_id=cfg.client_id)
-        return web.json_response(item)
+        return web.json_response(self._client_details(cfg, self._config_sources()))
 
     async def h_client_sessions(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -14352,6 +14636,16 @@ class Gateway:
             raise web.HTTPNotFound(text="unknown client")
         closed = await self.sessions.close_all_for_client(name, reason="admin closed")
         return web.json_response({"client": name, "closed": closed})
+
+    async def h_client_revoke(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        client.require_admin()
+        name = request.match_info["client"]
+        body = _parse_gateway_body(
+            ClientRevokeRequest, await _read_closed_json(request), "client.revoke"
+        )
+        closed = await self.revoke_client(name, body.token_fingerprint, client=client)
+        return web.json_response({"client": name, "revoked": True, "closed": closed})
 
     async def h_reload(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -15787,6 +16081,8 @@ class Gateway:
         router.add_post("/v1/targets/{target}/refresh", self.h_refresh)
         router.add_post("/v1/targets/{target}/preview", self.h_preview)
         router.add_post("/v1/targets/{target}/stop", self.h_stop)
+        router.add_post("/v1/targets/{target}/enable", self.h_enable)
+        router.add_post("/v1/targets/{target}/disable", self.h_disable)
         router.add_get(
             "/v1/targets/{target}/slurm-capabilities",
             self.h_slurm_capabilities,
@@ -15860,6 +16156,7 @@ class Gateway:
         router.add_get("/v1/clients/{client}", self.h_get_client)
         router.add_get("/v1/clients/{client}/sessions", self.h_client_sessions)
         router.add_delete("/v1/clients/{client}/sessions", self.h_client_sessions_close)
+        router.add_post("/v1/clients/{client}/revoke", self.h_client_revoke)
         router.add_post("/v1/enroll", self.h_enroll_create)
         router.add_get("/v1/enroll/{request}", self.h_enroll_poll)
         router.add_get("/v1/enroll-requests", self.h_enroll_list)
@@ -16275,8 +16572,9 @@ class Gateway:
             )
             if len(agent) > 28:
                 agent = agent[:27] + "\u2026"
+            state = runtime.state if self.config.targets[name].enabled else "suspended"
             print(
-                f"{name:<15} {runtime.state:<13} "
+                f"{name:<15} {state:<13} "
                 f"{runtime.active_route or '-':<13} "
                 f"{runtime.local_port if runtime.local_port else '-':<7} "
                 f"{self.config.targets[name].sharing:<10} "
@@ -16324,6 +16622,8 @@ def _is_new_structured_route(request: web.Request) -> bool:
         return False
     if path.startswith("/v1/data/"):
         return True
+    if path.startswith("/v1/clients/") and path.endswith("/revoke"):
+        return True
     if path.startswith("/v1/targets/"):
         parts = path.strip("/").split("/")
         if len(parts) >= 4:
@@ -16337,6 +16637,8 @@ def _is_new_structured_route(request: web.Request) -> bool:
                 "slurm-capabilities",
                 "sbatch-test",
                 "drafts",
+                "enable",
+                "disable",
             ):
                 return True
         # Explicit GET for a draft revision is a new route too.
