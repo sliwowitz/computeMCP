@@ -267,13 +267,16 @@ unit override.
 
 `computeMCP-notifications` shows each access request as a desktop notification
 with **Allow** and **Deny**. You can still decide with `computeMCP-gatewayctl`: a
-request that was decided elsewhere leaves the screen. The command asks the gateway
-every 30 seconds, and reports an outage after another 30 seconds.
+request that was decided elsewhere leaves the screen.
+
+The gateway keeps a marker file while a request waits. systemd starts the command
+when that file exists, and the command ends when no request is open. So nothing
+runs or polls in the meantime.
 
 **Compare the request ID** before you allow a request. The handshake prints it as
 `Request queued: ID`. Everybody who reaches the gateway can ask, under any client
-name that is not in use. The command asks about three requests at a time, and says
-when there are more.
+name that is not in use. The command asks about two requests at a time, and says
+when there are more. A notification that you close makes room for the next request.
 
 1. Install the `notifications` extra on the gateway host, from the repository
    root. It needs Python 3.12 or later, and no Terok installation:
@@ -282,12 +285,16 @@ when there are more.
    pipx install --force '.[notifications]'
    ```
 
-2. Install and start the user unit:
+2. Install the user units, and restart the gateway so that it keeps the marker:
 
    ```bash
-   install -Dm644 -t ~/.config/systemd/user systemd/compute-mcp-notifications.service
+   units=~/.config/systemd/user
+   install -Dm644 -t $units systemd/compute-mcp-notifications.{path,service}
+   install -Dm644 -t $units/compute-mcp-gateway.service.d \
+     systemd/compute-mcp-gateway.service.d/notifications.conf
    systemctl --user daemon-reload
-   systemctl --user enable --now compute-mcp-notifications.service
+   systemctl --user restart compute-mcp-gateway.service
+   systemctl --user enable --now compute-mcp-notifications.path
    ```
 
 **Allow** grants the targets that the notification names, like
@@ -299,11 +306,17 @@ can only be denied here, because an approval has to name the targets.
 | --- | --- |
 | **Allowed**, **Denied** | The gateway confirmed the decision. |
 | **computeMCP access request**, with a reason | The gateway refused the decision or was not reached. The request is still open. |
-| **Allow not confirmed**, **Deny not confirmed** | The answer was lost, and the decision is not sent again. Check `computeMCP-gatewayctl enrollments` and `computeMCP-gatewayctl clients`. |
+| **Allow not confirmed**, **Deny not confirmed** | The answer was lost, and the decision is not sent again. The notification stays until you close it. Check `computeMCP-gatewayctl enrollments` and `computeMCP-gatewayctl clients`. |
 
-The command uses the gateway address and the token of `computeMCP-gatewayctl`. On
-another machine, name both with `--gateway URL --operator-token-file FILE`. Use
-HTTPS or an SSH tunnel there, because plain HTTP exposes the token.
+The command uses the gateway address and the token of `computeMCP-gatewayctl`. The
+marker works only on the machine of the gateway. On another machine, let the command
+ask again and again, and name the address and the token:
+
+```bash
+computeMCP-notifications --poll 30 --gateway URL --operator-token-file FILE
+```
+
+Use HTTPS or an SSH tunnel there, because plain HTTP exposes the token.
 
 ### Reloading
 

@@ -315,7 +315,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `scripts/ensure-container.sh` | Reference `connect_command` script (starts a stopped container) |
 | `src/compute_mcp/bundles/computemcp-slurm/` | Canonical packaged bundle (`computemcp-container`), including the typed operations helper and manifest |
 | `config.example.toml` | Annotated example configuration |
-| `systemd/` | The shipped `compute-mcp-gateway.service` unit (run as a normal user) and the optional units for the vault signer, with its gateway drop-in, and for the desktop notifications |
+| `systemd/` | The shipped `compute-mcp-gateway.service` unit (run as a normal user) and the optional units for the vault signer and for the desktop notifications, each with its gateway drop-in |
 | `skills/` | The agent skill that teaches how to drive the `compute` MCP |
 
 ## Routing, transports, and host keys

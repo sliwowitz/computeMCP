@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+# SPDX-License-Identifier: ISC
+[Unit]
+Description=Start the notifications when a computeMCP access request waits
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Path]
+# The gateway keeps this file, see compute-mcp-gateway.service.d/notifications.conf.
+PathExists=%t/computeMCP/enrollment-waiting
+
+[Install]
+WantedBy=graphical-session.target

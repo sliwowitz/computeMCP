@@ -30,7 +30,7 @@ dependencies = [
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
 typecheck = ["pyright==1.1.414"]
 notifications = [
-    "terok-clearance @ https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a2/terok_clearance-0.8.4a2-py3-none-any.whl ; python_version >= '3.12'",
+    "terok-clearance @ git+https://github.com/terok-ai/terok-clearance@refs/pull/305/head ; python_version >= '3.12'",
 ]
 
 [project.scripts]

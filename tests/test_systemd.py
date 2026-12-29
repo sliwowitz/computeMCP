@@ -34,6 +34,16 @@ def test_signer_sockets_are_private() -> None:
     assert service["ExecStart"].endswith(f" --socket-dir %t/{RUNTIME_DIRECTORY}")
 
 
+def test_notifications_start_with_the_marker_of_the_gateway() -> None:
+    gateway = _unit(UNIT_PATH.with_name(UNIT_PATH.name + ".d") / "notifications.conf")
+    path = _unit(UNIT_PATH.with_name("compute-mcp-notifications.path"))
+    notifications = _unit(UNIT_PATH.with_name("compute-mcp-notifications.service"))
+    marker = path["Path"]["PathExists"]
+    assert gateway["Service"]["Environment"] == f"COMPUTEMCP_ENROLLMENT_MARKER={marker}"
+    assert marker.rpartition("/")[0] == "%t/" + gateway["Service"]["RuntimeDirectory"]
+    assert UNIT_PATH.name in notifications["Unit"]["PartOf"].split()
+
+
 def test_gateway_and_signer_share_one_lifecycle() -> None:
     """The gateway starts only after the signer reports ready, and stops it."""
     signer = _unit(SIGNER_PATH)

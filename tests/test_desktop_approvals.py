@@ -18,6 +18,7 @@ from aiohttp import web
 pytest.importorskip("terok_clearance", reason="needs the 'notifications' extra")
 
 from terok_clearance import CallbackNotifier
+from terok_clearance.domain import approvals
 
 from compute_mcp import desktop_approvals
 from compute_mcp.config import load_config
@@ -50,13 +51,13 @@ async def desktop(api, monkeypatch):  # noqa: F811
     shown = asyncio.Queue()
     notifier = CallbackNotifier(on_notify=shown.put_nowait)
 
-    async def create_notifier(_name):
+    async def create_notifier(_name, *, required):
+        assert required
         return notifier
 
     monkeypatch.setattr(desktop_approvals, "create_notifier", create_notifier)
-    monkeypatch.setattr(desktop_approvals, "POLL_INTERVAL_S", 0.01)
     address = str(api.make_url("/")).rstrip("/")
-    running = asyncio.create_task(desktop_approvals.run(address, "admin-token"))
+    running = asyncio.create_task(desktop_approvals.run(address, "admin-token", 0.01))
     yield notifier, shown
     running.cancel()
     with contextlib.suppress(asyncio.CancelledError):
@@ -160,9 +161,9 @@ async def test_a_flood_shows_a_few_requests_and_one_hint(api, desktop, closed): 
     notifications = [shown.get_nowait() for _ in range(shown.qsize())]
     questions = [n.nid for n in notifications if n.actions]
     (hint,) = [n for n in notifications if not n.actions]
-    assert len(questions) == 3 and "enrollments" in hint.body
+    assert len(questions) == 2 and "enrollments" in hint.body
     # Each answer makes room for the next request, until the rest fits.
-    for _ in range(5):
+    for _ in range(6):
         assert closed.empty()
         notifier.invoke_action(questions.pop(0), "deny")
         questions.append((await until(shown, lambda n: n.actions)).nid)
@@ -172,7 +173,7 @@ async def test_a_flood_shows_a_few_requests_and_one_hint(api, desktop, closed): 
 async def test_an_agent_token_shows_nothing_but_the_refusal(api, monkeypatch):  # noqa: F811
     shown = asyncio.Queue()
 
-    async def create_notifier(_name):
+    async def create_notifier(_name, *, required):
         return CallbackNotifier(on_notify=shown.put_nowait)
 
     monkeypatch.setattr(desktop_approvals, "create_notifier", create_notifier)
@@ -280,4 +281,78 @@ async def test_it_ends_when_there_is_no_desktop(api, monkeypatch):  # noqa: F811
     address = str(api.make_url("/")).rstrip("/")
     with pytest.raises(SystemExit, match="no desktop notification service"):
         async with asyncio.timeout(5):
-            await desktop_approvals.run(address, "admin-token")
+            await desktop_approvals.run(address, "admin-token", 0.01)
+
+
+# -- started for a request -------------------------------------------------
+@pytest.fixture
+def started(api, monkeypatch):  # noqa: F811
+    """Return a function that runs the application without polling."""
+    shown = asyncio.Queue()
+    notifier = CallbackNotifier(on_notify=shown.put_nowait)
+
+    async def create_notifier(_name, *, required):
+        return notifier
+
+    monkeypatch.setattr(desktop_approvals, "create_notifier", create_notifier)
+    monkeypatch.setattr(desktop_approvals, "CHECK_S", 0.01)
+    monkeypatch.setattr(approvals, "APPLIED_RETENTION_S", 0.2)
+    address = str(api.make_url("/")).rstrip("/")
+    return notifier, shown, lambda: desktop_approvals.run(address, "admin-token")
+
+
+async def test_it_ends_at_once_without_a_request(started):
+    _, shown, run = started
+    await asyncio.wait_for(run(), 5)
+    assert shown.empty()
+
+
+async def test_it_ends_after_the_last_confirmation(api, started):  # noqa: F811
+    notifier, shown, run = started
+    await ask(api)
+    await ask(api, client="other")
+    running = asyncio.create_task(run())
+    first = await until(shown, lambda n: n.actions)
+    notifier.invoke_action(first.nid, "deny")
+    await until(shown, lambda n: n.summary.startswith("Denied"))
+    await asyncio.sleep(0.4)
+    assert not running.done()
+    notifier.invoke_action(first.nid + 1, "deny")
+    await until(shown, lambda n: n.summary.startswith("Denied"))
+    assert not running.done()
+    await asyncio.wait_for(running, 5)
+
+
+async def test_it_ends_when_the_request_was_decided_elsewhere(api, started):  # noqa: F811
+    _, shown, run = started
+    request_id = await ask(api)
+    running = asyncio.create_task(run())
+    await until(shown, lambda n: n.actions)
+    await post(api, f"/v1/enroll-requests/{request_id}/deny", ADMIN)
+    await asyncio.wait_for(running, 5)
+
+
+async def test_an_unclear_answer_stays_on_the_screen(answer, api, started, monkeypatch):  # noqa: F811
+    notifier, shown, run = started
+    closed = []
+    monkeypatch.setattr(notifier, "_on_close", closed.append)
+    request_id = await ask(api)
+    answer[0].append(hang_up)
+    running = asyncio.create_task(run())
+    notifier.invoke_action((await until(shown, lambda n: n.actions)).nid, "allow")
+    await until(shown, lambda n: n.summary == "Allow not confirmed: ci")
+    # The gateway still lists the request.  A new start would ask about it again.
+    await asyncio.sleep(0.2)
+    assert not running.done()
+    await post(api, f"/v1/enroll-requests/{request_id}/deny", ADMIN)
+    await asyncio.wait_for(running, 5)
+    assert not closed
+
+
+async def test_it_stays_while_the_gateway_does_not_answer(api, started, outage):  # noqa: F811
+    _, _, run = started
+    with outage():
+        running = asyncio.create_task(run())
+        await asyncio.sleep(0.2)
+        assert not running.done()
+    await asyncio.wait_for(running, 5)

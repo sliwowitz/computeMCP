@@ -13,7 +13,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from urllib.parse import quote
 
 import aiohttp
@@ -24,18 +24,16 @@ from terok_clearance import (
     ApprovalRefused,
     ApprovalState,
     DecisionOutcome,
+    DesktopUnavailable,
+    Notifier,
     create_notifier,
 )
-from terok_clearance.notifications.factory import NullNotifier
 
-POLL_INTERVAL_S = 30.0  # the gateway logs every read
+CHECK_S = 1.0  # while a request is open, it can also be decided elsewhere
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=10.0)
 OUTAGE_S = 30.0  # a restart of the gateway is shorter, and not worth a notification
-MAX_QUESTIONS = 3
-MORE_REQUESTS = (
-    "More access requests are waiting. "
-    "To see them all: computeMCP-gatewayctl enrollments"
-)
+MAX_QUESTIONS = 2  # GNOME 46 shows three notifications: these and the hint
+MORE_HINT = "To see them all: computeMCP-gatewayctl enrollments"
 MAX_LABEL_LENGTH = 100
 MAX_REASON_LENGTH = 200
 
@@ -58,37 +56,40 @@ class AccessRequest:
         return bool(self.targets) and "*" not in self.targets
 
 
-async def run(gateway: str, token: str) -> None:
-    """Follow one gateway until cancelled."""
+async def run(gateway: str, token: str, poll: float | None = None) -> None:
+    """Show the requests of one gateway until none is open.
+
+    With *poll*, stay and ask again after that many seconds.
+    """
     headers = {"Authorization": f"Bearer {token}"}
     async with aiohttp.ClientSession(headers=headers, timeout=HTTP_TIMEOUT) as session:
         requests = AccessRequests(session, gateway)
         await requests.refresh()
-        log.info("waiting for access requests at %s", gateway)
+        if not (poll or requests.open):
+            return
+        try:
+            notifier = await create_notifier("computeMCP", required=True)
+        except DesktopUnavailable as exc:
+            raise SystemExit(str(exc)) from exc
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(_poll(requests))
-            await _show(requests.inbox)
+            showing = tasks.create_task(_show(requests.inbox, notifier))
+            while poll or requests.open:
+                await asyncio.sleep(poll or CHECK_S)
+                await requests.refresh()
+            showing.cancel()
 
 
-async def _poll(requests: AccessRequests) -> None:
-    """Read the gateway's list again and again."""
-    while True:
-        await asyncio.sleep(POLL_INTERVAL_S)
-        await requests.refresh()
+async def _show(inbox: ApprovalInbox[AccessRequest], notifier: Notifier) -> None:
+    """Show the requests, and one notification while the gateway does not answer.
 
-
-async def _show(inbox: ApprovalInbox[AccessRequest]) -> None:
-    """Ask about a few requests at a time, and say when there is more to know.
-
-    Whoever reaches the gateway can ask, so a flood must not fill the screen.
+    Whoever reaches the gateway can ask, so only a few requests are shown at a time.
     """
-    notifier = await create_notifier("computeMCP")
-    if isinstance(notifier, NullNotifier):
-        raise SystemExit("there is no desktop notification service")
     presenter = ApprovalPresenter(
         notifier,
         describe=describe,
         decide=lambda request, action: inbox.decide(request.revision, action),
+        max_questions=MAX_QUESTIONS,
+        more_hint=MORE_HINT,
     )
     status, status_id = "", 0
 
@@ -99,23 +100,19 @@ async def _show(inbox: ApprovalInbox[AccessRequest]) -> None:
 
     try:
         async for snapshot in inbox.watch():
-            pending = [r for r in snapshot.requests if r.state is ApprovalState.PENDING]
-            later = pending[MAX_QUESTIONS:]
-            shown = tuple(r for r in snapshot.requests if r not in later)
-            presenter.update(replace(snapshot, requests=shown))
-            news = snapshot.reason or (MORE_REQUESTS if later else "")
-            if news == status:
+            presenter.update(snapshot)
+            if snapshot.reason == status:
                 continue
-            if news:
+            status = snapshot.reason
+            if status:
                 status_id = await notifier.notify(
-                    "computeMCP", news, replaces_id=status_id, timeout_ms=0
+                    "computeMCP", status, replaces_id=status_id, timeout_ms=0
                 )
             else:
                 await withdraw_status()
                 status_id = 0
-            status = news
     finally:
-        await presenter.close()
+        await presenter.close(leave_unknown=True)
         await withdraw_status()
         await notifier.disconnect()
 
@@ -152,7 +149,20 @@ class AccessRequests:
         self._session = session
         self._url = f"{gateway}/v1/enroll-requests"
         self._failing_since: float | None = None
+        self._listed: dict[str, AccessRequest] = {}
         self.inbox: ApprovalInbox[AccessRequest] = ApprovalInbox(self._decide)
+
+    @property
+    def open(self) -> bool:
+        """Whether there is something to wait for.
+
+        A decision that nobody confirmed stays on the screen without this process,
+        once the gateway no longer lists its request.
+        """
+        return self._failing_since is not None or any(
+            request.state is not ApprovalState.UNKNOWN or request.request_id in self._listed
+            for request in self.inbox.snapshot().requests
+        )
 
     async def refresh(self) -> None:
         """Read the gateway's list once, and offer or withdraw pending requests.
@@ -175,6 +185,7 @@ class AccessRequests:
         if self._failing_since is not None:
             self._failing_since = None
             log.info("the gateway answers again")
+        self._listed = listed
         self.inbox.expire()
         self.inbox.invalidate(
             [

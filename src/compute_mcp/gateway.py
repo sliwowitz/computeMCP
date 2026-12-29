@@ -18795,6 +18795,8 @@ async def _amain(args: argparse.Namespace) -> int:
         state_root=state_root,
         token_file_override=args.token_file,
     )
+    if marker := os.environ.get("COMPUTEMCP_ENROLLMENT_MARKER"):
+        gateway.enrollments.marker = Path(marker)
     app = gateway.create_app()
     runner = web.AppRunner(app)
     await runner.setup()

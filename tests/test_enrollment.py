@@ -833,3 +833,32 @@ def test_reapproval_of_approved_or_consumed_preserves_grants_and_claim():
     assert pending.access == original_access
     assert pending.resource_limits == original_limits
     assert pending.request_id not in mgr._claimed
+
+
+def test_the_marker_exists_while_a_request_waits(tmp_path, monkeypatch):
+    mgr = EnrollmentManager()
+    mgr.marker = tmp_path / "waiting"
+    first, _ = mgr.create("one", ("hal",), None, None)
+    second, _ = mgr.create("two", ("hal",), None, None)
+    assert mgr.marker.exists()
+    mgr.deny(first.request_id)
+    assert mgr.marker.exists()
+    mgr.approve(second.request_id, access={"hal": {}})
+    assert not mgr.marker.exists()
+
+    late, _ = mgr.create("three", ("hal",), None, None)
+    assert mgr.marker.exists()
+    monkeypatch.setattr("compute_mcp.enrollment.time.time", lambda: late.expires_at + 1)
+    mgr.list_pending()
+    assert not mgr.marker.exists()
+
+
+def test_a_marker_that_cannot_be_written_stops_no_request(tmp_path, caplog):
+    mgr = EnrollmentManager()
+    mgr.marker = tmp_path / "missing" / "waiting"
+    mgr.create("one", ("hal",), None, None)
+    assert "cannot update the marker" in caplog.text
+    mgr.marker.parent.mkdir()
+    mgr.list_pending()
+    mgr.create("two", ("hal",), None, None)
+    assert mgr.marker.exists()

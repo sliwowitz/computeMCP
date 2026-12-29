@@ -28,9 +28,11 @@ Security properties:
 from __future__ import annotations
 
 import hmac
+import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .auth import hash_token, new_token
 from .config import (
@@ -53,6 +55,8 @@ _RESOURCE_LIMIT_INT_DIMENSIONS = frozenset(
 _RESOURCE_LIMIT_DIMENSIONS = _RESOURCE_LIMIT_INT_DIMENSIONS | frozenset(
     {"max-total-memory"}
 )
+
+log = logging.getLogger("compute_mcp.enrollment")
 
 PENDING = "pending"
 APPROVED = "approved"
@@ -383,6 +387,9 @@ class EnrollmentManager:
         self._max_pending = max_pending
         self._requests: dict[str, PendingEnrollment] = {}
         self._claimed: set[str] = set()
+        # This file exists while a request waits for the operator.
+        self.marker: Path | None = None
+        self._marked = False
 
     # -- request side ------------------------------------------------------
     def create(
@@ -512,6 +519,21 @@ class EnrollmentManager:
             if victim.request_id in self._claimed:
                 continue
             self._requests.pop(victim.request_id, None)
+        self._mark()
+
+    def _mark(self) -> None:
+        """Create or remove the marker file when that has changed."""
+        waiting = any(r.status == PENDING for r in self._requests.values())
+        if self.marker is None or waiting == self._marked:
+            return
+        try:
+            if waiting:
+                self.marker.touch()
+            else:
+                self.marker.unlink(missing_ok=True)
+            self._marked = waiting
+        except OSError as exc:
+            log.warning("cannot update the marker of waiting requests: %s", exc)
 
     def get_by_id(self, request_id: str) -> PendingEnrollment:
         self._expire()

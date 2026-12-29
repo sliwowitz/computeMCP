@@ -158,6 +158,31 @@ jobs:
             tests/test_slurm_policy.py \
             tests/test_slurm_policy_v2.py
 
+  notifications-systemd:
+    name: Notifications started by systemd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test,notifications]"
+      - name: Start requests, and let systemd start the notifications
+        env:
+          COMPUTEMCP_TEST_SYSTEMD: "1"
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python -m pytest -q -rP tests/e2e/test_notifications_systemd.py
+
   gateway-jobs:
     name: Gateway and jobs tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
