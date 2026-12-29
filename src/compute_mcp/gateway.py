@@ -36,6 +36,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import asyncssh
 from aiohttp import web
+from aiohttp.web_log import AccessLogger
 
 from . import __version__
 from . import gateway_data as gd
@@ -225,6 +226,9 @@ from .tunnel import (
 )
 
 log = logging.getLogger("compute_mcp.gateway")
+
+# Marks a read that programs repeat all the time.  The access log leaves it out.
+_ROUTINE = "compute_mcp.routine_read"
 
 # Frozen new-interface limits (signoff.yaml).
 CORRELATION_HEADER = "X-Correlation-ID"
@@ -14147,6 +14151,7 @@ class Gateway:
             else {}
         )
         parsed = _parse_gateway_body(TargetsListQuery, raw, "targets")
+        request[_ROUTINE] = True
         if parsed.detail == "minimal":
             rows = [
                 _minimal_target_row(row) for row in self.list_targets(client)
@@ -16266,6 +16271,7 @@ class Gateway:
             except EnrollmentError as exc:
                 raise web.HTTPNotFound(text=str(exc)) from exc
             if pending.status == PENDING:
+                request[_ROUTINE] = True
                 return web.json_response({"status": PENDING})
             if pending.status == APPROVED:
                 token = self.enrollments.consume(pending)
@@ -16498,6 +16504,7 @@ class Gateway:
             if r.access is not None:
                 entry.update(r.client_grant_kwargs())
             pending.append(entry)
+        request[_ROUTINE] = True
         return web.json_response({"pending": pending})
 
     async def h_enroll_approve(self, request: web.Request) -> web.Response:
@@ -17614,6 +17621,7 @@ class Gateway:
         )
 
     async def h_health(self, request: web.Request) -> web.Response:
+        request[_ROUTINE] = True
         return web.json_response({"status": "ok", "version": __version__})
 
     # -- aiohttp app -------------------------------------------------------
@@ -18778,6 +18786,18 @@ def build_production_gateway(
     return gateway
 
 
+def _access_log(gateway: Gateway) -> type[AccessLogger]:
+    """Return an access log without routine reads, unless the configuration wants them."""
+
+    class AccessLog(AccessLogger):
+        def log(self, request, response, time):
+            routine = _ROUTINE in request and response.status == 200
+            if not routine or gateway.config.server.log_routine_reads:
+                super().log(request, response, time)
+
+    return AccessLog
+
+
 async def _amain(args: argparse.Namespace) -> int:
     config = load_config(args.config, token_file=args.token_file)
     if args.listen:
@@ -18798,7 +18818,7 @@ async def _amain(args: argparse.Namespace) -> int:
     if marker := os.environ.get("COMPUTEMCP_ENROLLMENT_MARKER"):
         gateway.enrollments.marker = Path(marker)
     app = gateway.create_app()
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log_class=_access_log(gateway))
     await runner.setup()
     site = web.TCPSite(runner, config.server.listen, config.server.port)
     await site.start()

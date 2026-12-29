@@ -610,6 +610,7 @@ def test_distinct_tokens_still_accepted():
 
 def test_enrollment_disabled_by_default():
     assert parse_config(base_raw()).server.allow_enrollment is False
+    assert parse_config(base_raw()).server.log_routine_reads is False
     raw = base_raw()
     raw["server"]["allow_enrollment"] = True
     assert parse_config(raw).server.allow_enrollment is True

@@ -2289,6 +2289,7 @@ class ServerConfig:
     allow_enrollment: bool = False
     enroll_ttl: float = 600.0
     enroll_max_pending: int = 32
+    log_routine_reads: bool = False
 
 
 @dataclass(frozen=True)
@@ -3491,6 +3492,7 @@ _STRICT_SERVER_KEYS = frozenset(
         "allow_enrollment",
         "enroll_ttl",
         "enroll_max_pending",
+        "log_routine_reads",
     }
 )
 _STRICT_SSH_KEYS = frozenset(
@@ -3554,6 +3556,9 @@ def _load_server_config(raw: dict) -> ServerConfig:
             default=32,
             minimum=0,
             maximum=MAX_POLICY_COUNT,
+        ),
+        log_routine_reads=_field_bool(
+            server_raw, "log_routine_reads", "server", default=False
         ),
     )
 

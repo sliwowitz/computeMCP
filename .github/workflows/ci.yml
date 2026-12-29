@@ -206,6 +206,7 @@ jobs:
       - name: Run gateway and jobs tests
         run: |
           python -m pytest -q \
+            tests/test_access_log.py \
             tests/test_auth.py \
             tests/test_client_revoke.py \
             tests/test_control.py \

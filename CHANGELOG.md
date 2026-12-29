@@ -143,6 +143,8 @@ semantic versioning.
 - `computeMCP-notifications` shows access requests as desktop notifications with Allow
   and Deny. It needs the optional `notifications` extra. systemd can start it for a
   request, and `--poll SECONDS` follows a gateway on another machine.
+- The access log leaves out reads that programs repeat all the time, such as the list of
+  targets. `[server] log_routine_reads = true` logs them again.
 - Read-only headless artifact and full-log retrieval for completed managed
   private headless jobs without allocating a second job, opening an
   SSH/container endpoint, starting a container or mutating job state. MCP adds
