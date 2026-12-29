@@ -102,6 +102,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         "computeMCP-handshake",
         "computeMCP-slurm",
         "computeMCP-vault-signer",
+        "computeMCP-notifications",
     ):
         assert (vbin / script).is_file(), script
     slurm_help = _run([vbin / "computeMCP-slurm", "--help"])
@@ -121,7 +122,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         "installer-apply",
     ):
         assert command in ctl_help.stdout
-    for script in ("computeMCP-gateway", "computeMCP-handshake"):
+    for script in ("computeMCP-gateway", "computeMCP-handshake", "computeMCP-notifications"):
         result = _run([vbin / script, "--help"])
         assert result.returncode == 0, (script, result.stderr)
     # Installed shim rejects native submission commands with managed pointers
@@ -152,6 +153,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         "computeMCP-gatewayctl",
         "computeMCP-handshake",
         "computeMCP-mcp",
+        "computeMCP-notifications",
         "computeMCP-slurm",
         "computeMCP-vault-signer",
     ]

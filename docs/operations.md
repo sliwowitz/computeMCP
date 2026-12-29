@@ -263,6 +263,48 @@ unit override.
 - Removing a key from a scope does not close connections that already use it.
   Restart the gateway to close them.
 
+### Desktop notifications for access requests
+
+`computeMCP-notifications` shows each access request as a desktop notification
+with **Allow** and **Deny**. You can still decide with `computeMCP-gatewayctl`: a
+request that was decided elsewhere leaves the screen. The command asks the gateway
+every 30 seconds, and reports an outage after another 30 seconds.
+
+**Compare the request ID** before you allow a request. The handshake prints it as
+`Request queued: ID`. Everybody who reaches the gateway can ask, under any client
+name that is not in use. The command asks about three requests at a time, and says
+when there are more.
+
+1. Install the `notifications` extra on the gateway host, from the repository
+   root. It needs Python 3.12 or later, and no Terok installation:
+
+   ```bash
+   pipx install --force '.[notifications]'
+   ```
+
+2. Install and start the user unit:
+
+   ```bash
+   install -Dm644 -t ~/.config/systemd/user systemd/compute-mcp-notifications.service
+   systemctl --user daemon-reload
+   systemctl --user enable --now compute-mcp-notifications.service
+   ```
+
+**Allow** grants the targets that the notification names, like
+`computeMCP-gatewayctl approve ID --access-target TARGET,TARGET`. Queues, limits
+and shared resources need the command line. A request for `*`, or for no target,
+can only be denied here, because an approval has to name the targets.
+
+| Title | Meaning |
+| --- | --- |
+| **Allowed**, **Denied** | The gateway confirmed the decision. |
+| **computeMCP access request**, with a reason | The gateway refused the decision or was not reached. The request is still open. |
+| **Allow not confirmed**, **Deny not confirmed** | The answer was lost, and the decision is not sent again. Check `computeMCP-gatewayctl enrollments` and `computeMCP-gatewayctl clients`. |
+
+The command uses the gateway address and the token of `computeMCP-gatewayctl`. On
+another machine, name both with `--gateway URL --operator-token-file FILE`. Use
+HTTPS or an SSH tunnel there, because plain HTTP exposes the token.
+
 ### Reloading
 
 Two equivalent triggers re-read the full graph (config, tokens, `systems/`):

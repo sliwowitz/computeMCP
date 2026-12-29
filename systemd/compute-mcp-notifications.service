@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+# SPDX-License-Identifier: ISC
+[Unit]
+Description=Desktop notifications for computeMCP access requests
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/computeMCP-notifications
+# An interrupt takes the open notifications off the screen.
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=10
+# A missing extra or an unusable configuration stays as it is until fixed.
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=graphical-session.target

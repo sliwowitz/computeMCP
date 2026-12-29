@@ -306,6 +306,8 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/setup.py` | Interactive `--bootstrap` / `--add-target` configuration wizard |
 | `src/compute_mcp/handshake.py` | `computeMCP-handshake`: request access from inside a container |
 | `src/compute_mcp/vault_signer.py` | `computeMCP-vault-signer`: starts one Terok vault signer with an agent socket for each target |
+| `src/compute_mcp/notifications.py` | `computeMCP-notifications`: options of the desktop notifications, and what to install for them |
+| `src/compute_mcp/desktop_approvals.py` | Shows access requests on the desktop and sends the decisions; needs the `notifications` extra |
 | `src/compute_mcp/mcp_server.py` | `computeMCP-mcp`: MCP server (stdio) exposing `computeMCP_*` tools |
 | `src/compute_mcp/control.py` | `computeMCP-gatewayctl` operator CLI |
 | `src/compute_mcp/bundle.py` | Bundle manifest/digest, SFTP/stdin-stream bundle deployment, typed helper transport client and managed lifecycle transport |
@@ -313,7 +315,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `scripts/ensure-container.sh` | Reference `connect_command` script (starts a stopped container) |
 | `src/compute_mcp/bundles/computemcp-slurm/` | Canonical packaged bundle (`computemcp-container`), including the typed operations helper and manifest |
 | `config.example.toml` | Annotated example configuration |
-| `systemd/` | The shipped `compute-mcp-gateway.service` unit (run as a normal user) and the optional vault signer unit with its gateway drop-in |
+| `systemd/` | The shipped `compute-mcp-gateway.service` unit (run as a normal user) and the optional units for the vault signer, with its gateway drop-in, and for the desktop notifications |
 | `skills/` | The agent skill that teaches how to drive the `compute` MCP |
 
 ## Routing, transports, and host keys

@@ -363,6 +363,10 @@ access flags. The request never chooses these grants, approval cannot set
 `admin`, and other quota flags are not accepted. The gateway appends the
 client, reloads, and hands the token back once.
 
+On a Linux desktop,
+[notifications with Allow and Deny](docs/operations.md#desktop-notifications-for-access-requests)
+can take the place of these commands.
+
 ### 8. Terok agent container - configure the MCP and smoke-test
 
 A running agent does not see new shell variables; put the two values the
