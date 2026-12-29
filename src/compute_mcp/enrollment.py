@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import hmac
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from .auth import hash_token, new_token
@@ -378,7 +378,14 @@ def _new_request_id(existing: Mapping[str, object] | None = None) -> str:
 class EnrollmentManager:
     """In-memory, bounded, expiring queue of pending enrollment requests."""
 
-    def __init__(self, *, ttl: float = 600.0, max_pending: int = 32) -> None:
+    def __init__(
+        self,
+        *,
+        ttl: float = 600.0,
+        max_pending: int = 32,
+        announce: Callable[[], None] = lambda: None,
+    ) -> None:
+        self._announce = announce  # Called after each change except an expiry.
         self._ttl = ttl
         self._max_pending = max_pending
         self._requests: dict[str, PendingEnrollment] = {}
@@ -431,6 +438,7 @@ class EnrollmentManager:
         )
         self._requests[request.request_id] = request
         self._prune_terminal_history()
+        self._announce()
         return request, secret
 
     def get(self, request_id: str, secret: str) -> PendingEnrollment:
@@ -562,6 +570,7 @@ class EnrollmentManager:
         request.token = token
         self._claimed.discard(request_id)
         self._prune_terminal_history()
+        self._announce()
         return request, token
 
     def begin_deny(self, request_id: str) -> PendingEnrollment:
@@ -593,6 +602,7 @@ class EnrollmentManager:
             request.token = None
         self._claimed.discard(request_id)
         self._prune_terminal_history()
+        self._announce()
         return request
 
     def abort_deny(self, request_id: str) -> None:
@@ -617,6 +627,7 @@ class EnrollmentManager:
             request.status = DENIED
             request.token = None
         self._prune_terminal_history()
+        self._announce()
         return request
 
     def consume(self, request: PendingEnrollment) -> str | None:
@@ -627,6 +638,7 @@ class EnrollmentManager:
         request.token = None
         request.status = CONSUMED
         self._prune_terminal_history()
+        self._announce()
         return token
 
     def drop(self, request_id: str) -> None:

@@ -306,6 +306,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/setup.py` | Interactive `--bootstrap` / `--add-target` configuration wizard |
 | `src/compute_mcp/handshake.py` | `computeMCP-handshake`: request access from inside a container |
 | `src/compute_mcp/vault_signer.py` | `computeMCP-vault-signer`: starts one Terok vault signer with an agent socket for each target |
+| `src/compute_mcp/waiting_reads.py` | Lets a repeated HTTP read wait until its answer has changed |
 | `src/compute_mcp/notifications.py` | `computeMCP-notifications`: options of the desktop notifications, and what to install for them |
 | `src/compute_mcp/desktop_approvals.py` | Shows access requests on the desktop and sends the decisions; needs the `notifications` extra |
 | `src/compute_mcp/mcp_server.py` | `computeMCP-mcp`: MCP server (stdio) exposing `computeMCP_*` tools |

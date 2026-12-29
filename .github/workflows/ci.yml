@@ -210,6 +210,7 @@ jobs:
             tests/test_jobs_v2.py \
             tests/test_mcp_server.py \
             tests/test_notifications.py \
+            tests/test_waiting_reads.py \
             tests/test_queue_limits_v2.py \
             tests/test_quota_concurrency.py \
             tests/test_quota_config.py \

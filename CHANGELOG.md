@@ -140,6 +140,8 @@ semantic versioning.
   `client_key_sha256` optionally restricts a target to one agent key.
 - `computeMCP-vault-signer` and a systemd user unit serve the SSH keys of a Terok
   vault to the gateway, with one agent socket for each target.
+- `GET /v1/targets` and `GET /v1/enroll-requests` can wait for news: with the `ETag`
+  of the last answer and `?wait=1`, the gateway answers when the list has changed.
 - `computeMCP-notifications` and a systemd user unit show access requests as desktop
   notifications with Allow and Deny. They need the optional `notifications` extra.
 - Read-only headless artifact and full-log retrieval for completed managed

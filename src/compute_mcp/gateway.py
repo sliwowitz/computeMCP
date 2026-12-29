@@ -223,6 +223,7 @@ from .tunnel import (
     answers_ssh,
     route_agent_key,
 )
+from .waiting_reads import WaitingReads
 
 log = logging.getLogger("compute_mcp.gateway")
 
@@ -2260,6 +2261,15 @@ class TargetRuntime:
     # replacement route only when this flag is set; ordinary refresh refuses
     # to create a new login.
     route_invalidated_by_reload: bool = False
+    announce: Callable[[], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Announce the states that a client waits for, wherever they are set."""
+        super().__setattr__(name, value)
+        if name in ("state", "awaiting_factor") and self.announce is not None:
+            self.announce()
 
     def public(self, clients: int = 0) -> dict:
         return {
@@ -2685,8 +2695,13 @@ class Gateway:
                 conn, command
             ),
         )
+        self.waiting_reads = WaitingReads()
         self.runtimes: dict[str, TargetRuntime] = {
-            name: TargetRuntime(name=name, applied_target=target)
+            name: TargetRuntime(
+                name=name,
+                applied_target=target,
+                announce=self.waiting_reads.announce,
+            )
             for name, target in config.targets.items()
         }
         self._locks: dict[str, asyncio.Lock] = {}
@@ -2700,6 +2715,7 @@ class Gateway:
         self.enrollments = EnrollmentManager(
             ttl=config.server.enroll_ttl,
             max_pending=config.server.enroll_max_pending,
+            announce=self.waiting_reads.announce,
         )
         # Serialize enrollment file mutation + reload across requests.
         self._enrollment_lock = asyncio.Lock()
@@ -11374,6 +11390,7 @@ class Gateway:
             self.sessions.set_config(prepared.sessions)
             self.policy_snapshot = snapshot
             self.auth.replace_clients(self.config.clients)
+            self.waiting_reads.announce()
             with contextlib.suppress(Exception):
                 self._sync_data_clients()
             for revoked_client in revoked_clients:
@@ -11490,7 +11507,9 @@ class Gateway:
             for name in added_names:
                 target = prepared.targets[name]
                 self.runtimes[name] = TargetRuntime(
-                    name=name, applied_target=target
+                    name=name,
+                    applied_target=target,
+                    announce=self.waiting_reads.announce,
                 )
                 report["added"].append(name)
 
@@ -17632,7 +17651,9 @@ class Gateway:
         app.middlewares.append(_operation_client_middleware)
         router = app.router
         router.add_get("/v1/health", self.h_health)
-        router.add_get("/v1/targets", self.h_list_targets)
+        router.add_get(
+            "/v1/targets", self.waiting_reads.allow(self.h_list_targets)
+        )
         router.add_get("/v1/targets/{target}", self.h_get_target)
         router.add_post("/v1/targets/{target}/open", self.h_target_open)
         router.add_post("/v1/targets/{target}/shared", self.h_target_shared)
@@ -17724,7 +17745,9 @@ class Gateway:
         router.add_post("/v1/clients/{client}/revoke", self.h_client_revoke)
         router.add_post("/v1/enroll", self.h_enroll_create)
         router.add_get("/v1/enroll/{request}", self.h_enroll_poll)
-        router.add_get("/v1/enroll-requests", self.h_enroll_list)
+        router.add_get(
+            "/v1/enroll-requests", self.waiting_reads.allow(self.h_enroll_list)
+        )
         router.add_post("/v1/enroll-requests/{request}/approve", self.h_enroll_approve)
         router.add_post("/v1/enroll-requests/{request}/deny", self.h_enroll_deny)
         router.add_get("/v1/files/stat", self.h_file_stat)
@@ -17738,6 +17761,7 @@ class Gateway:
         router.add_post("/v1/files/rename", self.h_file_rename)
         router.add_post("/v1/files/chmod", self.h_file_chmod)
         app.on_startup.append(self._on_startup)
+        app.on_shutdown.append(self.waiting_reads.end)
         app.on_cleanup.append(self._on_cleanup)
         return app
 

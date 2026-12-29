@@ -2387,6 +2387,14 @@ POST   /v1/enroll-requests/{request}/approve # admin: explicit access tree, 409 
 POST   /v1/enroll-requests/{request}/deny    # admin
 ```
 
+`GET /v1/targets` and `GET /v1/enroll-requests` can wait for news, so that a client
+need not ask again and again. Send the `ETag` of the last answer as
+`If-None-Match`, with `?wait=1&timeout=SECONDS` (at most 60, default 30). The
+gateway answers with the whole list as soon as it differs, or with 304 when the
+time is up. A new or decided request, a changed target state and a reload are
+answered at once. Other changes, such as an expired request, are found when the
+time is up. Eight reads of one client can wait at the same time; one more gets 429.
+
 Headless retrieval endpoints are authenticated and structured-error routes.
 `GET /v1/jobs/{job_id}/logs` keeps the legacy 32 KiB tail when `offset`/`limit`
 are omitted and switches to raw-byte paging when `offset` is supplied (limit
