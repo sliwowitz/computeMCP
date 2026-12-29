@@ -267,8 +267,8 @@ unit override.
 
 `computeMCP-notifications` shows each access request as a desktop notification
 with **Allow** and **Deny**. You can still decide with `computeMCP-gatewayctl`: a
-request that was decided elsewhere leaves the screen. The command asks the gateway
-every 30 seconds, and reports an outage after another 30 seconds.
+request that was decided elsewhere leaves the screen. An outage of the gateway is
+reported after 30 seconds.
 
 **Compare the request ID** before you allow a request. The handshake prints it as
 `Request queued: ID`. Everybody who reaches the gateway can ask, under any client

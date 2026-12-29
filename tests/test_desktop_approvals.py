@@ -18,6 +18,7 @@ from aiohttp import web
 pytest.importorskip("terok_clearance", reason="needs the 'notifications' extra")
 
 from terok_clearance import CallbackNotifier
+from terok_clearance.domain import approvals
 
 from compute_mcp import desktop_approvals
 from compute_mcp.config import load_config
@@ -54,7 +55,8 @@ async def desktop(api, monkeypatch):  # noqa: F811
         return notifier
 
     monkeypatch.setattr(desktop_approvals, "create_notifier", create_notifier)
-    monkeypatch.setattr(desktop_approvals, "POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(desktop_approvals, "RETRY_INTERVAL_S", 0.01)
+    monkeypatch.setattr(desktop_approvals, "PACE_S", 0.01)
     address = str(api.make_url("/")).rstrip("/")
     running = asyncio.create_task(desktop_approvals.run(address, "admin-token"))
     yield notifier, shown
@@ -169,6 +171,17 @@ async def test_a_flood_shows_a_few_requests_and_one_hint(api, desktop, closed): 
     assert await asyncio.wait_for(closed.get(), 5) == hint.nid
 
 
+async def test_a_confirmation_goes_away(api, desktop, closed, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(approvals, "APPLIED_RETENTION_S", 0.1)
+    monkeypatch.setattr(desktop_approvals, "WAIT_S", 0.1)
+    notifier, shown = desktop
+    await ask(api)
+    pending = await until(shown, lambda n: n.actions)
+    notifier.invoke_action(pending.nid, "deny")
+    await until(shown, lambda n: n.summary == "Denied: ci")
+    assert await asyncio.wait_for(closed.get(), 2) == pending.nid
+
+
 async def test_an_agent_token_shows_nothing_but_the_refusal(api, monkeypatch):  # noqa: F811
     shown = asyncio.Queue()
 
@@ -246,6 +259,7 @@ def outage(gateway, monkeypatch):  # noqa: F811
     def outage():
         with monkeypatch.context() as patch:
             patch.setattr(gateway.enrollments, "list_pending", None)
+            gateway.waiting_reads.announce()  # ends the wait, like a lost connection
             yield
 
     return outage
@@ -273,6 +287,35 @@ async def test_a_long_outage_is_shown_until_it_ends(desktop, closed, outage, mon
         await asyncio.sleep(0.1)
         assert shown.empty() and closed.empty()
     assert await asyncio.wait_for(closed.get(), 5) == lost.nid
+
+
+async def test_a_quiet_gateway_is_asked_once(api, gateway, desktop):  # noqa: F811
+    await asyncio.sleep(0.1)
+    reads, listed = [], gateway.enrollments.list_pending
+    gateway.enrollments.list_pending = lambda: reads.append(1) or listed()
+    await asyncio.sleep(0.3)
+    assert not reads
+    await ask(api)
+    async with asyncio.timeout(1):
+        await until(desktop[1], lambda n: n.actions)
+
+
+async def test_a_changing_list_is_read_at_a_pace(api, gateway, desktop, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(desktop_approvals, "PACE_S", 2.0)
+    await asyncio.sleep(0.1)
+    reads, count = [], iter(range(10**6))
+
+    def list_pending():
+        reads.append(1)
+        gateway.waiting_reads.announce()
+        return [replace(row, label=str(next(count))) for row in listed()]
+
+    listed = gateway.enrollments.list_pending
+    await ask(api)
+    gateway.enrollments.list_pending = list_pending
+    gateway.waiting_reads.announce()
+    await asyncio.sleep(1)
+    assert 1 <= len(reads) <= desktop_approvals.BURST + 1
 
 
 async def test_it_ends_when_there_is_no_desktop(api, monkeypatch):  # noqa: F811

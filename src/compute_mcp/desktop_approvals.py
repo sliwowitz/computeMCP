@@ -28,8 +28,11 @@ from terok_clearance import (
 )
 from terok_clearance.notifications.factory import NullNotifier
 
-POLL_INTERVAL_S = 30.0  # the gateway logs every read
+WAIT_S = 50  # less than the minute after which many proxies give up
+RETRY_INTERVAL_S = 10.0
+BURST, PACE_S = 5, 2.0  # answers that may come at once, and the pace after that
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=10.0)
+WAIT_TIMEOUT = aiohttp.ClientTimeout(total=WAIT_S + 10.0)
 OUTAGE_S = 30.0  # a restart of the gateway is shorter, and not worth a notification
 MAX_QUESTIONS = 3
 MORE_REQUESTS = (
@@ -66,15 +69,26 @@ async def run(gateway: str, token: str) -> None:
         await requests.refresh()
         log.info("waiting for access requests at %s", gateway)
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(_poll(requests))
+            tasks.create_task(_follow(requests))
             await _show(requests.inbox)
 
 
-async def _poll(requests: AccessRequests) -> None:
-    """Read the gateway's list again and again."""
+async def _follow(requests: AccessRequests) -> None:
+    """Wait for the next answer of the gateway, or try again a little later.
+
+    When the list keeps changing, waiting for news would be a busy loop.  So
+    only a burst of answers is read at once, and then one in ``PACE_S``.
+    """
+    credit, last = float(BURST), time.monotonic()
     while True:
-        await asyncio.sleep(POLL_INTERVAL_S)
-        await requests.refresh()
+        answered = await requests.refresh()
+        now = time.monotonic()
+        credit = min(BURST, credit + (now - last) / PACE_S) - 1
+        last = now
+        if not answered:
+            await asyncio.sleep(RETRY_INTERVAL_S)
+        elif credit < 0:
+            await asyncio.sleep(PACE_S)
 
 
 async def _show(inbox: ApprovalInbox[AccessRequest]) -> None:
@@ -152,17 +166,20 @@ class AccessRequests:
         self._session = session
         self._url = f"{gateway}/v1/enroll-requests"
         self._failing_since: float | None = None
+        self._tag = ""  # names the last answer; without it, the gateway answers at once
         self.inbox: ApprovalInbox[AccessRequest] = ApprovalInbox(self._decide)
 
-    async def refresh(self) -> None:
-        """Read the gateway's list once, and offer or withdraw pending requests.
+    async def refresh(self) -> bool:
+        """Wait for a new list, and offer or withdraw pending requests.
 
-        A decided request stays as it is.  Its state says what became of the
-        decision made here, and the list does not.
+        Returns whether the gateway answered.  A decided request stays as it is.
+        Its state says what became of the decision made here, and the list does
+        not.
         """
         try:
             listed = await self._pending()
         except Exception as exc:  # whatever it is, there is no list
+            self._tag = ""
             now = time.monotonic()
             if self._failing_since is None:
                 self._failing_since = now
@@ -171,11 +188,13 @@ class AccessRequests:
                 self.inbox.set_available(
                     False, f"Cannot read the access requests: {exc}"
                 )
-            return
+            return False
         if self._failing_since is not None:
             self._failing_since = None
             log.info("the gateway answers again")
-        self.inbox.expire()
+        self.inbox.expire()  # takes confirmations off the screen after a while
+        if listed is None:
+            return True
         self.inbox.invalidate(
             [
                 known.request_id
@@ -188,9 +207,24 @@ class AccessRequests:
             if self.inbox.get(request_id) is None:
                 self.inbox.offer(request_id, request)
         self.inbox.set_available(True)
+        return True
 
-    async def _pending(self) -> dict[str, AccessRequest]:
-        """Return the requests that nobody has decided, by their ID."""
+    async def _pending(self) -> dict[str, AccessRequest] | None:
+        """Return the undecided requests by their ID, or None if nothing changed."""
+        async with self._session.get(
+            self._url,
+            params={"wait": "1", "timeout": str(WAIT_S)},
+            headers={"If-None-Match": self._tag} if self._tag else {},
+            timeout=WAIT_TIMEOUT,
+            allow_redirects=False,
+        ) as reply:
+            if reply.status == 304:
+                return None
+            reply.raise_for_status()
+            rows = (await reply.json())["pending"]
+            if "ETag" not in reply.headers:
+                raise OSError("the gateway is older than this command")
+            self._tag = reply.headers["ETag"]
         return {
             row["request_id"]: AccessRequest(
                 request_id=row["request_id"],
@@ -199,7 +233,7 @@ class AccessRequests:
                 label=row["label"] or "",
                 source=row["source"] or "",
             )
-            for row in (await self._call("GET"))["pending"]
+            for row in rows
             if row["status"] == "pending"
         }
 
@@ -208,22 +242,22 @@ class AccessRequests:
         path = "/" + quote(request.request_id, safe="")
         if action == "allow":
             grant = {"access": {target: {} for target in request.targets}}
-            wanted, reply = "approved", await self._call("POST", f"{path}/approve", grant)
+            wanted, reply = "approved", await self._send(f"{path}/approve", grant)
         else:
-            wanted, reply = "denied", await self._call("POST", f"{path}/deny")
+            wanted, reply = "denied", await self._send(f"{path}/deny")
         if (status := reply["status"]) == wanted:
             return DecisionOutcome(True)
         return DecisionOutcome(False, f"The gateway says {status!a}.")
 
-    async def _call(self, method: str, path: str = "", body: dict | None = None) -> dict:
-        """Send one request, and return the answer.
+    async def _send(self, path: str, body: dict | None = None) -> dict:
+        """Send one decision, and return the answer.
 
         Raises ``ApprovalRefused`` when the gateway certainly did nothing: it
         was not reached, or it refused.
         """
         try:
-            async with self._session.request(
-                method, self._url + path, json=body, allow_redirects=False
+            async with self._session.post(
+                self._url + path, json=body, allow_redirects=False
             ) as reply:
                 if 400 <= reply.status < 500:
                     reason = (await reply.text())[:MAX_REASON_LENGTH]
